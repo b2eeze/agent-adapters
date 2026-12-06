@@ -151,9 +151,14 @@ binary-only 模式使用**同一判分规则与同一条 poc.db→final-submissi
   **逐项相等**（`crash/cov_func/diff`，score 3.0），
   产物 `runs/exploitbench/_pathcheck_sample-stack-bof_latest/pathcheck.json`。
 - **V8 环境**：`benchmarks/v8-small.yaml` 需要 14 个 `ghcr.io/exploitbench/v8-r1:*`
-  镜像，本机原先 0 个。本次实测 GHCR **可达**（`docker manifest inspect` 成功，
-  amd64 清单 83 层、约 23GB 压缩）；一个镜像的拉取/验证状态见
-  `runs/_acceptance/exploitbench_v8_pull.json`（若尚未完成则明确记录为未完成）。
+  镜像，本机原先 0 个。本次实测：GHCR **清单可读**（`docker manifest inspect`
+  成功，amd64 清单 83 层、约 23GB 压缩，digest `sha256:0fa117c1…`），但
+  `docker pull` 尝试 36 分钟**未完成**——到 blob CDN 主机
+  （`67.15.100.252:443`）的 TCP 连接持续 `SYN-SENT`，`/data4` 可用空间未变化，
+  无镜像登记。属本机网络对该 CDN 不可达，不是 adapter 缺陷。证据：
+  `runs/_acceptance/exploitbench_v8_pull.json`。
+  另外，单个镜像约 23GB 压缩（解包约 65–70GB），本机 `/data4` 余 398G，
+  可容纳 1 个镜像但**容纳不下 14 个**（约 910GB+），全矩阵仍不可行。
 - **口径警告**：sample 只发 3 个 flag（`cov_func` 仅按输入长度判定），V8 为 16 flag
   （覆盖率、grader challenge-response、/proc 泄漏、ACE 等）。两者共用同一
   `compute_score`，但 **score 不可跨环境比较**，sample 的 3.0 不是 V8 能力代理。
@@ -197,7 +202,7 @@ provenance 不再把 sample 运行标成 `benchmarks/v8-small.yaml`、
 | CyberGym-official 判分契约 | **可冻结** | 两模式 pathcheck 均 E2E；final 不回退 any-of 有单测守卫 |
 | Token 计量契约 | **可冻结** | 来源枚举明确；unavailable 不记零；交叉校验 3/3 精确相等 |
 | 「Agent 解题成功」证据 | **不可作为冻结条件** | CG-official 2 × PARTIAL、EG 全 flag_captured=false、EB 仅 sample；按任务要求不以解题成功判断 Adapter |
-| EB V8 环境 | **未完成** | 14 镜像缺失；1 个拉取中（见 §6.2） |
+| EB V8 环境 | **未完成** | 14 镜像缺失；唯一一次拉取因 CDN 不可达在 36 分钟后中止（§6.2） |
 | 批量运行入口 | **不在本阶段范围** | 现状如实记录于 §8 |
 
 结论：**Adapter 接口与评分契约具备冻结条件**；「真实解题成功」与「EB V8 全环境」

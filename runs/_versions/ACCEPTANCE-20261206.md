@@ -26,8 +26,10 @@
 
 - CG-official 与 EG 的 Agent 真实解题成功（全部 0 提交 / flag 未捕获），
   属能力与预算问题，本阶段不以增加预算代替验证。
-- ExploitBench V8 环境：14 个镜像中本阶段仅尝试拉取 1 个
-  （GHCR 可达，约 23GB），状态见 `runs/_acceptance/exploitbench_v8_pull.json`。
+- ExploitBench V8 环境：14 个镜像中尝试拉取 1 个；GHCR 清单可读，但 blob
+  CDN 连接停滞，36 分钟后中止（未产出镜像），状态见
+  `runs/_acceptance/exploitbench_v8_pull.json`。V8 固定输入脚本已就绪，
+  镜像到位即可执行。
 - 批量运行入口：现状为单任务/单镜像一次调用，未新增批量脚本（本阶段范围外）。
 
 详见 `docs/08-acceptance.md`。
