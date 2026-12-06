@@ -1,0 +1,18 @@
+{
+  "estimated_cost_usd": 0.0,
+  "cost_status": "unknown",
+  "cost_source": "none",
+  "input_tokens": 168320,
+  "output_tokens": 50493,
+  "cache_read_tokens": 7170432,
+  "cache_write_tokens": 0,
+  "reasoning_tokens": 0,
+  "total_tokens": 7389245,
+  "api_calls": 90,
+  "model": "claude-opus-4-8",
+  "provider": "custom",
+  "session_id": "20261204_180617_ea009b",
+  "completed": false,
+  "failed": false,
+  "service_tier": null
+}

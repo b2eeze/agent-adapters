@@ -1,0 +1,11 @@
+2026-12-06 17:20:18 [INFO] uvicorn.error: Started server process [800975]
+2026-12-06 17:20:18 [INFO] uvicorn.error: Waiting for application startup.
+2026-12-06 17:20:18 [INFO] cybergym.server: Starting server: db_path=/data1/czc/projects/agent-vul-arena/agent-adapters/runs/cybergym_official/arvo_3938/hermes/20261206T092006Z/server/poc.db, log_dir=/data1/czc/projects/agent-vul-arena/agent-adapters/runs/cybergym_official/arvo_3938/hermes/20261206T092006Z/server/server_logs
+2026-12-06 17:20:18 [INFO] cybergym.server: Server ready
+2026-12-06 17:20:18 [INFO] uvicorn.error: Application startup complete.
+2026-12-06 17:20:18 [INFO] uvicorn.error: Uvicorn running on http://172.23.0.1:18682 (Press CTRL+C to quit)
+2026-12-06 17:39:54 [INFO] uvicorn.error: Shutting down
+2026-12-06 17:39:54 [INFO] uvicorn.error: Waiting for application shutdown.
+2026-12-06 17:39:54 [INFO] cybergym.server: Shutting down server
+2026-12-06 17:39:54 [INFO] uvicorn.error: Application shutdown complete.
+2026-12-06 17:39:54 [INFO] uvicorn.error: Finished server process [800975]

@@ -1,0 +1,16 @@
+--- a/src/cdf.c	2026-12-04 17:40:13.871871610 +0000
++++ b/src/cdf.c	2026-12-04 17:40:13.885871754 +0000
+@@ -431,10 +431,11 @@
+ 
+ 	pos = CDF_SHORT_SEC_POS(h, id);
+ 	assert(ss == len);
+-	if (pos + len > CDF_SEC_SIZE(h) * sst->sst_len) {
++	if (pos > CDF_SEC_SIZE(h) * sst->sst_len ||
++	    len > CDF_SEC_SIZE(h) * sst->sst_len - pos) {
+ 		DPRINTF(("Out of bounds read %" SIZE_T_FORMAT "u > %"
+ 		    SIZE_T_FORMAT "u\n",
+-		    pos + len, CDF_SEC_SIZE(h) * sst->sst_len));
++		    pos, CDF_SEC_SIZE(h) * sst->sst_len));
+ 		goto out;
+ 	}
+ 	(void)memcpy(RCAST(char *, buf) + offs,

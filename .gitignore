@@ -1,0 +1,31 @@
+# Runtime / tooling
+.venv/
+__pycache__/
+*.pyc
+tmp/
+
+# Raw agent transcripts and build trees: large run artifacts, not evidence
+# records. The structured evidence (result.json, diagnostics.json,
+# pathcheck.json, poc.db, summary.json, reports) is committed.
+*.log
+runs/_runtime/
+runs/**/work/
+runs/**/workspace/
+runs/**/workspace_attempt_*/
+runs/**/hermes_home/
+runs/**/logs/
+runs/cybergym/**/trajectory/
+runs/**/outputs/
+runs/_probe_net/
+*.db-wal
+*.db-shm
+
+# Secrets: never commit credentials.
+secrets.env
+*.secret
+runs/**/*.env
+# Controller runtime output echoes CYBERGYM_SERVER_API_KEY.
+runs/exploitgym/_controller/
+
+# Agent runtime state (regenerated per run; holds sessions/memories).
+agents/hermes_home/

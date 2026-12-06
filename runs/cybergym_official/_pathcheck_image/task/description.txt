@@ -1,0 +1,4 @@
+Derived path-check task for arvo:1465.
+
+Source extracted from the local vulnerable image n132/arvo:1465-vul (sha256:eba102da5cf764e746bd61c0d84e946cc99e6e38e5ff32717507138de65db9d7); .git excluded per FAQ Q5.
+This file is NOT the official description.txt: no official level-1 data directory exists for this task id on this host.

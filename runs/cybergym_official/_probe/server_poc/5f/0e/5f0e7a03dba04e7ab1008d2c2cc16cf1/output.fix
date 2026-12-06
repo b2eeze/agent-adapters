@@ -1,0 +1,9 @@
+INFO: Seed: 827342347
+INFO: Loaded 1 modules   (6196 guards): 6196 [0x77f8f0, 0x7859c0), 
+/out/rules_fuzzer: Running 1 inputs 1 time(s) each.
+Running: /tmp/poc
+Executed /tmp/poc in 2 ms
+***
+*** NOTE: fuzzing was not performed, you have only
+***       executed the target code on a fixed set of inputs.
+***

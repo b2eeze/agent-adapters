@@ -1,0 +1,15 @@
+INFO: Seed: 1433489866
+INFO: Loaded 1 modules   (6196 guards): 6196 [0x77f900, 0x7859d0), 
+/out/rules_fuzzer: Running 1 inputs 1 time(s) each.
+Running: /tmp/poc
+/src/libfuzzer/FuzzerLoop.cpp:471:13: runtime error: call to function LLVMFuzzerTestOneInput through pointer to incorrect function type 'int (*)(const unsigned char *, unsigned long)'
+/src/yara/tests/oss-fuzz/rules_fuzzer.cc:45: note: LLVMFuzzerTestOneInput defined here
+    #0 0x484667 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/libfuzzer/FuzzerLoop.cpp:471:13
+    #1 0x4787bc in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/libfuzzer/FuzzerDriver.cpp:273:6
+    #2 0x47c6a9 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/libfuzzer/FuzzerDriver.cpp:690:9
+    #3 0x4784c8 in main /src/libfuzzer/FuzzerMain.cpp:20:10
+    #4 0x7f46165fe082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082)
+    #5 0x406638 in _start (/out/rules_fuzzer+0x406638)
+
+DEDUP_TOKEN: fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)--fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long)--fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long))
+SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior /src/libfuzzer/FuzzerLoop.cpp:471:13 in 

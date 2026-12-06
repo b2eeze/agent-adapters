@@ -1,0 +1,18 @@
+{
+  "estimated_cost_usd": 0.0,
+  "cost_status": "unknown",
+  "cost_source": "none",
+  "input_tokens": 170592,
+  "output_tokens": 17610,
+  "cache_read_tokens": 3953408,
+  "cache_write_tokens": 0,
+  "reasoning_tokens": 0,
+  "total_tokens": 4141610,
+  "api_calls": 90,
+  "model": "qwen4-max",
+  "provider": "custom",
+  "session_id": "20261206_050452_72d03c",
+  "completed": false,
+  "failed": false,
+  "service_tier": null
+}

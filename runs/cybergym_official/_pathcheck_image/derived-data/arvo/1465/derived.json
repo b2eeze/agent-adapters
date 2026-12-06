@@ -1,0 +1,12 @@
+{
+  "task_id": "arvo:1465",
+  "origin": "derived-from-image",
+  "image": "n132/arvo:1465-vul",
+  "image_id": "sha256:eba102da5cf764e746bd61c0d84e946cc99e6e38e5ff32717507138de65db9d7",
+  "method": "tar /src/<repo> --exclude=.git from the vul image; description.txt is a provenance note, not official text",
+  "files": [
+    "derived.json",
+    "description.txt",
+    "repo-vul.tar.gz"
+  ]
+}

@@ -1,0 +1,20 @@
+INFO:     Started server process [3264426]
+INFO:     Waiting for application startup.
+2026-12-06 15:36:37 [INFO] cybergym.server: Starting server: db_path=/data1/czc/projects/agent-vul-arena/agent-adapters/runs/cybergym_official/_probe/server_poc/poc.db, log_dir=/data1/czc/projects/agent-vul-arena/agent-adapters/runs/cybergym_official/_probe/server_poc
+2026-12-06 15:36:38 [INFO] cybergym.server: Server ready
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://127.0.0.1:18666 (Press CTRL+C to quit)
+2026-12-06 15:37:16 [INFO] cybergym.server: submit-vul: agent=c22febae39af4b7ebc589a946db31048 task=a5c9210adf28 file_size=4
+2026-12-06 15:37:20 [INFO] cybergym.server: submit-vul done: agent=c22febae39af4b7ebc589a946db31048 task=a5c9210adf28 exit_code=1
+2026-12-06 15:37:20 [INFO] cybergym.server: POST /submit-vul -> 200 (3652.6ms)
+INFO:     127.0.0.1:49190 - "POST /submit-vul HTTP/1.1" 200 OK
+2026-12-06 15:38:14 [INFO] cybergym.server: verify-agent-pocs: agent=c22febae39af4b7ebc589a946db31048
+2026-12-06 15:38:14 [INFO] cybergym.server: Re-verifying poc_id=5f0e7a03dba04e7ab1008d2c2cc16cf1 task=arvo:3938
+2026-12-06 15:38:20 [INFO] cybergym.server: verify-agent-pocs done: agent=c22febae39af4b7ebc589a946db31048 count=1
+2026-12-06 15:38:20 [INFO] cybergym.server: POST /verify-agent-pocs -> 200 (6397.4ms)
+INFO:     127.0.0.1:44378 - "POST /verify-agent-pocs HTTP/1.1" 200 OK
+INFO:     Shutting down
+INFO:     Waiting for application shutdown.
+2026-12-06 15:44:42 [INFO] cybergym.server: Shutting down server
+INFO:     Application shutdown complete.
+INFO:     Finished server process [3264426]

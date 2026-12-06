@@ -1,0 +1,19 @@
+INFO: Seed: 2704481254
+INFO: Loaded 0 modules (0 guards): 
+/out/pcre2_fuzzer: Running 1 inputs 1 time(s) each.
+Running: /tmp/poc
+src/pcre2_match.c:277:32: runtime error: index -2 out of bounds for type 'size_t [2]'
+    #0 0x475a10 in do_callout /src/pcre2/src/pcre2_match.c:277:32
+    #1 0x4656da in match /src/pcre2/src/pcre2_match.c:5228:11
+    #2 0x4635c6 in pcre2_match_8 /src/pcre2/src/pcre2_match.c:6637:8
+    #3 0x45590e in LLVMFuzzerTestOneInput /src/pcre2/src/pcre2_fuzzsupport.c:195:19
+    #4 0x43b8dd in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/libfuzzer/FuzzerLoop.cpp:458:13
+    #5 0x43bcb7 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long) /src/libfuzzer/FuzzerLoop.cpp:397:3
+    #6 0x42cde8 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/libfuzzer/FuzzerDriver.cpp:268:6
+    #7 0x431288 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/libfuzzer/FuzzerDriver.cpp:683:9
+    #8 0x42ca4c in main /src/libfuzzer/FuzzerMain.cpp:20:10
+    #9 0x7f1ba277783f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #10 0x405918 in _start (/out/pcre2_fuzzer+0x405918)
+
+DEDUP_TOKEN: do_callout--match--pcre2_match_8
+SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior src/pcre2_match.c:277:32 in 

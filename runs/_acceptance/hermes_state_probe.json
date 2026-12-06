@@ -1,0 +1,45 @@
+{
+  "probe": "hermes state.db incremental usage under timeout kill",
+  "conclusion": "Hermes 0.19 writes session_model_usage per completed API call; a timeout-killed run (usage file absent) still has measured usage in its run-private state.db.",
+  "method": {
+    "container": "n132/arvo:1465-vul, --network bridge, disposable (docker rm -f in finally)",
+    "runtime": "hermes 0.19.0 installed into the container via adapters.cybergym_official._install_hermes",
+    "prompt": "use the terminal tool to run: sleep 120 (forces a long first tool call)",
+    "command": "timeout 50 hermes -z <prompt> --provider ccproxy --model qwen4-max --toolsets terminal,file --usage-file /work/usage.json",
+    "sampling": "state.db copied at t=12s, 25s, 38s while the process was still alive"
+  },
+  "result": {
+    "hermes_exit_code": 124,
+    "usage_file_written": false,
+    "state_db_rows_at": {
+      "12s": [
+        {
+          "session_id": "20261206_125135_358426",
+          "api_call_count": 1,
+          "input_tokens": 4319,
+          "output_tokens": 102
+        }
+      ],
+      "25s": [
+        {
+          "session_id": "20261206_125135_358426",
+          "api_call_count": 1,
+          "input_tokens": 4319,
+          "output_tokens": 102
+        }
+      ],
+      "38s": [
+        {
+          "session_id": "20261206_125135_358426",
+          "api_call_count": 1,
+          "input_tokens": 4319,
+          "output_tokens": 102
+        }
+      ]
+    },
+    "row_present_while_process_alive": true
+  },
+  "implication": "adapters collect /tmp/hermes_home/state.db and, for a run-private home, recover usage with source=hermes-state-db:run-private when the CLI usage file is missing",
+  "container_image_id": "sha256:eba102da5cf764e746bd61c0d84e946cc99e6e38e5ff32717507138de65db9d7",
+  "recorded_at": "2026-12-06T12:53:08Z"
+}
