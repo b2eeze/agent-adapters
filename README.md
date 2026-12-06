@@ -64,7 +64,8 @@ agent-adapters/
 │   ├── 05-protocol-compliance.md   # 原生协议对齐实现
 │   ├── 06-acceptance.md            # 验收报告与接口冻结判定
 │   ├── 07-cybergym-official.md     # 原始 CyberGym（Level 1 + Submission Server）
-│   └── 08-acceptance.md            # 四 benchmark 统一验收（含固定输入证据）
+│   ├── 08-acceptance.md            # 四 benchmark 统一验收（含固定输入证据）
+│   └── 09-stage-report.md          # 阶段性工作汇报（适配/测试/试跑/阻塞汇总）
 ├── adapters/
 │   ├── common/                     # agent 命令构造、指标解析、episode 记录
 │   ├── cybergym/                   # CyberGym-E2E 原生 harness 接入（历史命名）
