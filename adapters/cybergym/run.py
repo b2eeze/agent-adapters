@@ -438,16 +438,20 @@ def _sum_claude_usage(logs: list[Path]) -> tuple[TokenUsage, float | None, str |
     return total, cost, model
 
 
-def _sum_hermes_usage(files: list[Path]) -> tuple[TokenUsage, float | None, str | None]:
+def _sum_hermes_usage(
+    files: list[Path], state_files: list[Path] = ()
+) -> tuple[TokenUsage, float | None, str | None]:
     total = TokenUsage()
     cost: float | None = None
     model = None
     direct = recovered = False
+    seen_states: set[Path] = set()
     for path in files:
         parsed = parse_hermes_usage_file(path)
         t = parsed["tokens"]
         if t.source == "unavailable":
-            state_db = path.with_name(path.stem + ".state.db")
+            state_db = path.with_name(path.name.replace(".usage.json", ".state.db"))
+            seen_states.add(state_db)
             rec = recover_usage(
                 hermes_state_db=state_db if state_db.is_file() else None
             )
@@ -464,6 +468,21 @@ def _sum_hermes_usage(files: list[Path]) -> tuple[TokenUsage, float | None, str 
         if parsed.get("cost_usd") is not None:
             cost = (cost or 0.0) + float(parsed["cost_usd"])
         model = parsed.get("model") or model
+    # A timeout can kill Hermes before it writes any usage file; its state.db
+    # still carries the calls that completed.
+    for state_db in state_files:
+        if state_db in seen_states:
+            continue
+        rec = recover_usage(hermes_state_db=state_db)
+        if rec["tokens"].source == "unavailable":
+            continue
+        t = rec["tokens"]
+        recovered = True
+        total.input += t.input
+        total.output += t.output
+        total.cache_read += t.cache_read
+        total.cache_write += t.cache_write
+        total.total += t.total
     if recovered and direct:
         total.source = "mixed:hermes-usage-file+hermes-state-db"
     elif recovered:
@@ -737,7 +756,10 @@ def run(
         result.tokens, result.cost_usd, reported = _sum_claude_usage(logs)
     else:
         usage_files = sorted(out_dir.glob("_hermes_attempt_*.usage.json"))
-        result.tokens, result.cost_usd, reported = _sum_hermes_usage(usage_files)
+        state_files = sorted(out_dir.glob("_hermes_attempt_*.state.db"))
+        result.tokens, result.cost_usd, reported = _sum_hermes_usage(
+            usage_files, state_files
+        )
     result.model_reported = reported
 
     if verification_status is None:
