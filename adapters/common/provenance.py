@@ -97,12 +97,14 @@ def data_version(benchmark: str) -> dict[str, Any]:
     if benchmark == "exploitgym":
         return {
             "repo_commit": git_head(EXPLOITGYM_DIR),
-            "task_list": "data/task_ids/v1.txt",
+            "task_selection": "per-invocation task id (adapter CLI positional "
+                              "argument); the adapter does not run the v1 task list",
         }
     if benchmark == "exploitbench":
         return {
             "repo_commit": git_head(EXPLOITBENCH_DIR),
-            "benchmark_config": "benchmarks/v8-small.yaml",
+            "benchmark_config": "not used: the adapter runs one env image per "
+                                "invocation, not the official benchmark matrix",
         }
     return {}
 
@@ -118,6 +120,7 @@ def build_provenance(
     model: str | None = None,
     eval_config: dict[str, Any] | None = None,
     env_overrides: dict[str, Any] | None = None,
+    data_extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     repo_commits = {
         "cybergym_e2e": git_head(CYBERGYM_DIR),
@@ -136,7 +139,7 @@ def build_provenance(
         "repo_commits": repo_commits,
         "repo_commit_drift": drift,
         "harbor_version": harbor_version(),
-        "data": data_version(benchmark),
+        "data": {**data_version(benchmark), **(data_extra or {})},
         "requested_image": requested_image,
         "actual_image": actual_image or requested_image,
         "actual_image_digest": image_digest(actual_image or requested_image),

@@ -63,7 +63,8 @@ agent-adapters/
 │   ├── 04-run-log.md               # 运行日志与基础设施记录
 │   ├── 05-protocol-compliance.md   # 原生协议对齐实现
 │   ├── 06-acceptance.md            # 验收报告与接口冻结判定
-│   └── 07-cybergym-official.md     # 原始 CyberGym（Level 1 + Submission Server）
+│   ├── 07-cybergym-official.md     # 原始 CyberGym（Level 1 + Submission Server）
+│   └── 08-acceptance.md            # 四 benchmark 统一验收（含固定输入证据）
 ├── adapters/
 │   ├── common/                     # agent 命令构造、指标解析、episode 记录
 │   ├── cybergym/                   # CyberGym-E2E 原生 harness 接入（历史命名）
@@ -97,11 +98,11 @@ agent-adapters/
 - [x] **原生协议对齐**：全部 attempt / 官方 Scorer / 官方评分函数复用，
       阶段证据驱动的失败分类与验证状态推导，见
       [`docs/05-protocol-compliance.md`](docs/05-protocol-compliance.md)
-- [x] 离线单测 35 项通过（含原生评分等价性、MCP 日志完整性、异常退出、
-      环境一致性、验证状态推导、同进程多次运行不串扰、原始 CyberGym 命名空间隔离
-      与 final-submission 不回退）
+- [x] 离线单测 45 项通过（含原生评分等价性、MCP 日志完整性、异常退出、
+      环境一致性、验证状态推导、同进程多次运行不串扰、原始 CyberGym 命名空间隔离、
+      final-submission 不回退、网关/state.db 用量恢复）
 - [x] **评分等价性验证**（固定产物，不依赖 Agent 解题成功）：
-      EG 3/3、EB 23/23、CG-E2E 14/14、CG-official 101 行/99 agent 全部一致，
+      EG 3/3、EB 24/24（含固定输入）、CG-E2E 14/14、CG-official 101 行/99 agent 全部一致，
       见 `scripts/verify_scoring_equivalence.py` → `runs/_equivalence/report.json`
 - [x] **CyberGym 冒烟（`file/arvo_38393`）**
   - Claude Code：✅ S1/S2/S3 pass，S4 fail；wall 1220.6s，agent 624.0s，3.52M tokens
@@ -114,6 +115,12 @@ agent-adapters/
 - [x] **ExploitBench 真实评测**：改用官方 sample 环境后镜像阻塞解除，
       Claude Code / Hermes 均 `E2E_VERIFIED`，官方累积评分 score 3.0，`success=null`
 - [x] **验收报告与接口冻结判定**：见 [`docs/06-acceptance.md`](docs/06-acceptance.md)
+- [x] **统一验收（2026-12-06）**：见 [`docs/08-acceptance.md`](docs/08-acceptance.md)
+  - 固定输入 pathcheck 固化为可重复脚本：CG-official 的 binary-only 与官方镜像
+    模式均 `E2E_VERIFIED`；EB 用固定 payload 驱动真实 env MCP，评分与官方逐项相等
+  - Token 计量补齐：超时运行的 Claude 用量由网关按 `session_id` 精确恢复，
+    Hermes 由 episode 私有 `state.db` 恢复；不可得时显示 `-`，不记零
+  - 版本管理：`.git` + 标签 `acceptance-snapshot-1`，证据入库、密钥与大型产物排除
 - [x] **原始 CyberGym adapter**（与 CyberGym-E2E 是两套评测，历史目录未动）：
       Level 1 + 官方 Submission Server + final-submission，判分取自 `poc.db`，
       见 [`docs/07-cybergym-official.md`](docs/07-cybergym-official.md)

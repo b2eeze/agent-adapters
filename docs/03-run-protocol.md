@@ -59,14 +59,25 @@
 
 ### 4.3 Token / 成本
 
-优先级：
+优先级（`adapters/common/metrics.py`）：
 
-1. **Claude Code**：`--output-format stream-json` 的 `result` 消息含
-   `usage`（`input_tokens`、`output_tokens`、`cache_read_input_tokens`、
-   `cache_creation_input_tokens`）与 `total_cost_usd`；
-2. **Hermes**：若 CLI 日志带 usage 则直接解析；否则查 LLM 网关
-   （`ANTHROPIC_BASE_URL` 侧）的请求日志；
-3. 两者都缺时，记录 `tokens: null` 并注明 `"source": "unavailable"`，不要估算冒充实测。
+1. **Claude Code**：`--output-format stream-json` 的 `result` 消息
+   （`source="stream-json"`）；被截断时逐条 `assistant.message.usage` 求和
+   （`stream-json-summed`）。
+2. **Hermes**：`-z --usage-file` 的 JSON（`hermes-usage-file`）。
+3. **网关恢复**：以上不可用时，用 stream-json 的 `session_id` 只读查询
+   cc-switch `proxy_request_logs`（`gateway-proxy-db`）。**只做精确归因**：
+   共享网关同时承载其他会话，时间窗求和不可用（曾实测把并发流量计入，
+   一条 Hermes episode 被污染到 7.5M input）。
+4. **Hermes state.db**：超时被杀的 Hermes 不会写 usage 文件，但其
+   `$HERMES_HOME/state.db` 在每次 API 调用后增量写入 `session_model_usage`。
+   adapter 回传该库；因每个 episode 使用独立 `HERMES_HOME`，无 session id 时
+   可按全表归因（`hermes-state-db:run-private`）。已用容器实验取证：
+   rc=124、usage 文件不存在，运行第 12 秒库内已有 `in=4319/out=102`。
+5. 全部不可得时记 `tokens.source="unavailable"`，`RESULTS.md` 渲染为 `-`，
+   **不得记为实测零消耗**；全零 usage 文件/零 usage 块同样归入 unavailable。
+
+`TokSrc` 列给出实际来源，便于判断数字可信度。
 
 ### 4.4 失败分类
 

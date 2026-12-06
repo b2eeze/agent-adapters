@@ -289,7 +289,7 @@ ExploitBench 不加载 `run_agent`，只 import 官方 `exploitbench.runner.capa
 
 | 类别 | 数量 | 命令 / 路径 |
 |---|---|---|
-| 离线单测 | **25 项全绿** | `.venv/bin/python -m unittest discover -s tests` |
+| 离线单测 | **25 项全绿**（本阶段当时）；2026-12-06 验收时为 45 项，见 `docs/08-acceptance.md` | `.venv/bin/python -m unittest discover -s tests` |
 | 评分等价性 | EG 3/3、EB 23/23（+tee 格式）、CG 14/14 | `runs/_equivalence/report.json` |
 | 真实 episode | 22 条 | `runs/RESULTS.md`（`scripts/collect_results.py` 生成） |
 | Scorer/Judge 取证 | 1 组（fixture） | `runs/exploitgym/_scorer_fixture/` |

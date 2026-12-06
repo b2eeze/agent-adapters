@@ -85,6 +85,8 @@ def main() -> None:
         "由 `scripts/collect_results.py` 生成。时间单位为秒；token 为 input+output；",
         "`Tokens = -` 表示用量不可得（source=unavailable），**不是**实测零消耗；",
         "`TokSrc` 给出计量来源（CLI 日志 / 网关请求库 / Hermes state.db）。",
+        "历史 result.json 不回写；对 `unavailable` 的恢复值见",
+        "`runs/_equivalence/report.json → usage_recovery`。",
         "`success = —` 表示该 benchmark 没有单一 success 布尔（如 ExploitBench）；",
         "`native` 列是原生评分摘要（CyberGym status / ExploitGym flag / ExploitBench score）。",
         "`cybergym` 指 CyberGym-E2E（Stage 1–4）；`cybergym-official` 指原始 CyberGym",
