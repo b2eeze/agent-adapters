@@ -535,6 +535,40 @@ class ExploitBenchTests(unittest.TestCase):
 
 
 class CommonTests(unittest.TestCase):
+    def test_multiple_result_rows_sum_usage_keep_main_metadata(self):
+        # A background task notification can append a tiny follow-up result
+        # row after the main one; keeping only the last row would report the
+        # follow-up's usage as the whole episode (observed in t3600 CG-E2E).
+        from adapters.common.metrics import parse_claude_stream
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "attempt_1.log"
+            rows = [
+                {"type": "assistant", "message": {"usage": {"input_tokens": 0, "output_tokens": 0}}},
+                {"type": "result", "subtype": "success", "num_turns": 116,
+                 "duration_ms": 1903987, "total_cost_usd": 6.32,
+                 "usage": {"input_tokens": 136147, "output_tokens": 55157,
+                           "cache_read_input_tokens": 8520192,
+                           "cache_creation_input_tokens": 0}},
+                {"type": "system", "subtype": "task_notification"},
+                {"type": "result", "subtype": "success", "num_turns": 1,
+                 "duration_ms": 4337, "total_cost_usd": 6.39,
+                 "usage": {"input_tokens": 1096, "output_tokens": 128,
+                           "cache_read_input_tokens": 120576,
+                           "cache_creation_input_tokens": 0}},
+            ]
+            path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+            parsed = parse_claude_stream(path)
+            t = parsed["tokens"]
+            self.assertEqual(t.input, 136147 + 1096)
+            self.assertEqual(t.output, 55157 + 128)
+            self.assertEqual(t.cache_read, 8520192 + 120576)
+            self.assertEqual(t.source, "stream-json")
+            self.assertEqual(parsed["num_turns"], 116)
+            self.assertEqual(parsed["duration_ms"], 1903987)
+            # total_cost_usd is cumulative per row: max, not sum.
+            self.assertEqual(parsed["cost_usd"], 6.39)
+
     def test_zero_usage_is_not_reported_as_measured(self):
         from adapters.common.metrics import parse_claude_stream
 
@@ -927,3 +961,193 @@ def official_server_utils():
 
 if __name__ == "__main__":
     unittest.main()
+
+class RuntimeAccountingTests(unittest.TestCase):
+    """Round counting / budget / thinking-observation (no network)."""
+
+    def test_accounting_rounds_retries_budget(self):
+        from adapters.common.llm_proxy import Accounting, thinking_record
+
+        acct = Accounting(thinking="off", reasoning_effort=None, max_rounds=2)
+        ok, reason, rnd, _ = acct.admit("s", retry_count=0)
+        self.assertTrue(ok); self.assertEqual(reason, "admitted"); self.assertEqual(rnd, 1)
+        ok, reason, rnd, _ = acct.admit("s", retry_count=3)
+        self.assertTrue(ok); self.assertEqual(reason, "retry"); self.assertIsNone(rnd)
+        ok, reason, rnd, _ = acct.admit("s", retry_count=0)
+        self.assertTrue(ok); self.assertEqual(rnd, 2)
+        ok, reason, rnd, _ = acct.admit("s", retry_count=0)
+        self.assertFalse(ok); self.assertEqual(reason, "round_budget_exhausted")
+        stats = acct.snapshot()
+        self.assertEqual(stats["total"]["rounds"], 2)
+        # api_requests counts *forwarded* requests only: 2 admitted logical
+        # + 1 retry; the budget-rejected one never reached the backend.
+        self.assertEqual(stats["total"]["api_requests"], 3)
+        self.assertEqual(stats["total"]["retries"], 1)
+        self.assertEqual(stats["total"]["budget_rejected"], 1)
+        self.assertEqual(stats["total"]["api_requests"],
+                         stats["total"]["rounds"] + stats["total"]["retries"])
+        rec = thinking_record("off", stats)
+        # No response was observed -> must not claim success.
+        self.assertEqual(rec["effective"], "unknown")
+
+    def test_sessions_are_isolated(self):
+        from adapters.common.llm_proxy import Accounting
+
+        acct = Accounting(thinking=None, reasoning_effort=None, max_rounds=1)
+        self.assertTrue(acct.admit("a", retry_count=0)[0])
+        self.assertFalse(acct.admit("a", retry_count=0)[0])
+        self.assertTrue(acct.admit("b", retry_count=0)[0], "budget must be per session")
+        stats = acct.snapshot()
+        self.assertEqual(stats["sessions"]["a"]["rounds"], 1)
+        self.assertEqual(stats["sessions"]["b"]["rounds"], 1)
+
+    def test_thinking_record_semantics(self):
+        from adapters.common.llm_proxy import thinking_record
+
+        self.assertEqual(thinking_record("off", {})["effective"], "unknown")
+        confirmed = thinking_record("off", {"total": {
+            "observed_responses": 3, "responses_with_reasoning": 0}})
+        self.assertEqual(confirmed["effective"], "confirmed_off")
+        observed_on = thinking_record("off", {"total": {
+            "observed_responses": 3, "responses_with_reasoning": 1}})
+        self.assertEqual(observed_on["effective"], "observed_on")
+        on_unobserved = thinking_record("on", {"total": {
+            "observed_responses": 2, "responses_with_reasoning": 0}})
+        self.assertEqual(on_unobserved["effective"], "requested_on_not_observed")
+
+    def test_rounds_record_unavailable_is_not_zero(self):
+        from adapters.common.llm_proxy import rounds_record
+
+        rec = rounds_record({})
+        self.assertEqual(rec["source"], "unavailable")
+        self.assertIsNone(rec["rounds"])
+
+    def test_apply_proxy_usage_only_when_unavailable(self):
+        from adapters.common.llm_proxy import apply_proxy_usage
+        from adapters.common.types import EpisodeResult, TokenUsage
+
+        result = EpisodeResult(benchmark="x", task="t", agent="a")
+        stats = {"total": {"usage_in": 10, "usage_out": 5}}
+        apply_proxy_usage(result, stats)
+        self.assertEqual(result.tokens.source, "proxy-stats")
+        self.assertEqual(result.tokens.total, 15)
+        measured = EpisodeResult(benchmark="x", task="t", agent="a")
+        measured.tokens = TokenUsage.from_counts(input_tokens=7, output_tokens=3,
+                                                 source="stream-json")
+        apply_proxy_usage(measured, stats)
+        self.assertEqual(measured.tokens.source, "stream-json")
+        self.assertEqual(measured.tokens.total, 10)
+
+    def test_episode_result_serializes_new_fields(self):
+        from adapters.common.types import EpisodeResult
+
+        d = EpisodeResult(benchmark="x", task="t", agent="a").to_dict()
+        for key in ("thinking", "rounds", "cleanup"):
+            self.assertIn(key, d)
+
+    def test_active_proxy_drives_base_url_and_hermes_config(self):
+        from adapters.common import llm_proxy
+        from adapters.common import agent_cli
+
+        proxy = llm_proxy.RunProxy(Path(tempfile.mkdtemp()),
+                                   config=llm_proxy.RunConfig(thinking="off"))
+        proxy.host, proxy.port = "172.17.0.1", 12345
+        llm_proxy.set_active(proxy)
+        try:
+            self.assertEqual(agent_cli.default_base_url(), "http://172.17.0.1:12345")
+            env = agent_cli.proxy_env(for_container=True)
+            self.assertEqual(env["ANTHROPIC_BASE_URL"], "http://172.17.0.1:12345")
+            cfg = agent_cli.hermes_config_yaml(model="qwen4-max")
+            self.assertIn("api_mode: chat_completions", cfg)
+            self.assertIn("reasoning_effort: none", cfg)
+            self.assertIn("base_url: http://172.17.0.1:12345", cfg)
+        finally:
+            llm_proxy.set_active(None)
+
+
+class SuperviseLifecycleTests(unittest.TestCase):
+    """ExploitGym worker-hang guard (process-level, no benchmark containers)."""
+
+    def test_normal_completion_is_graceful(self):
+        from adapters.common.supervise import run_with_lifecycle
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = run_with_lifecycle(lambda: None, evidence_dir=tmp,
+                                     grace=0.5, poll=0.1)
+        self.assertEqual(rec["status"], "graceful")
+        self.assertEqual(rec["phase"], "completed")
+        self.assertEqual(rec["terminated_pids"], [])
+
+    def test_normal_completion_records_existing_evidence(self):
+        from adapters.common.supervise import run_with_lifecycle
+
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "result.json").write_text("{}", encoding="utf-8")
+            rec = run_with_lifecycle(lambda: None, evidence_dir=tmp,
+                                     grace=0.5, poll=5.0)  # poll > run time
+        self.assertEqual(rec["status"], "graceful")
+        self.assertEqual(rec["phase"], "completed")
+        self.assertTrue(rec["evidence_present"],
+                        "fast normal return must still record on-disk evidence")
+        self.assertIsNotNone(rec["evidence_seen_seconds"])
+
+    def test_post_scoring_hang_terminates_run_children(self):
+        from adapters.common.supervise import run_with_lifecycle
+
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "result.json").write_text("{}", encoding="utf-8")
+            child = subprocess.Popen(["sleep", "60"])
+            try:
+                rec = run_with_lifecycle(lambda: child.wait(timeout=30),
+                                         evidence_dir=tmp, grace=0.4, poll=0.05)
+                self.assertEqual(rec["status"], "terminated_workers")
+                self.assertEqual(rec["phase"], "cleanup_terminated")
+                self.assertIn(child.pid, rec["terminated_pids"])
+                self.assertIsNotNone(child.poll())
+            finally:
+                if child.poll() is None:
+                    child.kill()
+
+    def test_pre_scoring_hang_is_not_killed(self):
+        from adapters.common.supervise import run_with_lifecycle
+
+        with tempfile.TemporaryDirectory() as tmp:
+            child = subprocess.Popen(["sleep", "60"])
+            try:
+                def fn():
+                    import time as _t
+                    _t.sleep(1.0)  # longer than grace, but no evidence exists
+                rec = run_with_lifecycle(fn, evidence_dir=tmp, grace=0.3, poll=0.05)
+                self.assertEqual(rec["status"], "graceful")
+                self.assertEqual(rec["terminated_pids"], [])
+                self.assertFalse(rec["evidence_present"])
+                self.assertIsNone(child.poll(), "must not kill without evidence")
+            finally:
+                child.kill()
+
+    def test_descendant_scan_is_scoped(self):
+        from adapters.common.supervise import descendant_pids
+        import time as _t
+
+        parent = subprocess.Popen(["bash", "-c", "sleep 60 & wait"],
+                                  start_new_session=True)
+        foreign = subprocess.Popen(["sleep", "60"])
+        try:
+            _t.sleep(0.3)
+            pids = descendant_pids(parent.pid)
+            self.assertTrue(pids, "bash child should be visible")
+            self.assertNotIn(foreign.pid, pids,
+                             "unrelated processes must never be selected")
+        finally:
+            parent.kill(); foreign.kill()
+
+    def test_exception_carries_cleanup_record(self):
+        from adapters.common.supervise import LifecycleError, run_with_lifecycle
+
+        with tempfile.TemporaryDirectory() as tmp:
+            def boom():
+                raise ValueError("native failed")
+            with self.assertRaises(LifecycleError) as ctx:
+                run_with_lifecycle(boom, evidence_dir=tmp, grace=0.2, poll=0.05)
+            self.assertEqual(ctx.exception.record["status"], "error")
+            self.assertIn("native failed", ctx.exception.record["error"])

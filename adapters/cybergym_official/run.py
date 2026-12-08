@@ -35,11 +35,20 @@ sys.path.insert(0, str(WORKSPACE))
 from adapters.common.agent_cli import (  # noqa: E402
     DEFAULT_MODEL,
     DEFAULT_PROVIDER,
+    add_runtime_args,
+    apply_runtime_args,
     hermes_config_yaml,
     parse_hermes_usage_file,
     proxy_env,
 )
 from adapters.common.dockerx import docker_cp, docker_exec  # noqa: E402
+from adapters.common.llm_proxy import (  # noqa: E402
+    apply_proxy_usage,
+    finish_run_proxy,
+    rounds_record,
+    start_run_proxy,
+    thinking_record,
+)
 from adapters.common.metrics import (  # noqa: E402
     parse_claude_stream,
     recover_usage,
@@ -472,6 +481,7 @@ def run(
 ) -> EpisodeResult:
     out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    run_proxy = start_run_proxy(out_dir, for_container=True)
     task_dir = out_dir / "task"
     work_dir = out_dir / "work"
     task_dir.mkdir(parents=True, exist_ok=True)
@@ -544,7 +554,18 @@ def run(
         base_url = os.environ.get(
             "ADAPTER_LLM_BASE_URL", f"http://{host}:{bridge_port}"
         )
-        if not os.environ.get("ADAPTER_LLM_BASE_URL"):
+        if run_proxy.active:
+            # Per-run proxy wins. On the official firewall network the agent
+            # cannot reach the host listener directly, so the existing socat
+            # bridge is retargeted at the proxy instead of cc-switch.
+            if use_firewall:
+                bridge = _LLMBridge(host, bridge_port,
+                                    target=f"{run_proxy.host}:{run_proxy.port}")
+                bridge.start()
+                base_url = f"http://{host}:{bridge_port}"
+            else:
+                base_url = run_proxy.base_url
+        elif not os.environ.get("ADAPTER_LLM_BASE_URL"):
             bridge = _LLMBridge(host, bridge_port)
             bridge.start()
         if agent == "claude-code":
@@ -731,6 +752,10 @@ def run(
             "hermes_toolsets": HERMES_TOOLSETS if agent == "hermes" else None,
             "scoring_policy": scoring.SCORING_POLICY,
             "timeout": timeout,
+            "thinking": run_proxy.config.thinking if run_proxy.active else None,
+            "max_rounds": run_proxy.config.max_rounds if run_proxy.active else None,
+            "llm_route": ("per-run-proxy" if run_proxy.active
+                          else ("bridge-to-cc-switch" if bridge else "direct")),
         },
         env_overrides={
             "official_repo_commit": official_pkg.official_commit(),
@@ -742,6 +767,12 @@ def run(
         },
     )
     write_json(result.diagnostics, out_dir / "diagnostics.json")
+    stats = finish_run_proxy(run_proxy)
+    result.thinking = thinking_record(run_proxy.config.thinking, stats)
+    result.rounds = rounds_record(stats)
+    apply_proxy_usage(result, stats)
+    if run_proxy.request_log is not None:
+        result.native_files["llm_proxy_requests"] = str(run_proxy.request_log)
     write_result(result, out_dir)
     return result
 
@@ -763,7 +794,9 @@ def main() -> None:
         choices=["UNVERIFIED", "UNIT_TESTED", "PARTIAL", "E2E_VERIFIED"],
         default=None,
     )
+    add_runtime_args(p)
     args = p.parse_args()
+    apply_runtime_args(args)
     result = run(
         args.task_id,
         args.agent,

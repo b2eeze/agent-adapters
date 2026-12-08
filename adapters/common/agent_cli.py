@@ -27,6 +27,44 @@ DEFAULT_PROVIDER = "ccproxy"
 DEFAULT_BASE_URL = os.environ.get("ADAPTER_LLM_BASE_URL", "http://172.17.0.1:15722")
 DEFAULT_API_KEY = os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN") or "PROXY_MANAGED"
 
+
+def default_base_url() -> str:
+    """Resolve the agent LLM endpoint at call time (not at import time).
+
+    Priority: the per-run proxy started by ``llm_proxy.start_run_proxy``,
+    then ``ADAPTER_LLM_BASE_URL``, then the historical default. The proxy
+    registry is a module global so adapters that read this dynamically pick
+    up a per-run override without mutating the process environment.
+    """
+    from . import llm_proxy  # local import: llm_proxy imports us lazily too
+
+    active = llm_proxy.active_base_url()
+    if active:
+        return active
+    return os.environ.get("ADAPTER_LLM_BASE_URL", DEFAULT_BASE_URL)
+
+
+def add_runtime_args(parser) -> None:
+    """Attach the unified thinking/round-budget switches to an adapter CLI."""
+    parser.add_argument("--thinking", choices=["on", "off", "auto"], default=None,
+                        help="thinking switch enforced at the proxy (default: unset = pass-through)")
+    parser.add_argument("--reasoning-effort", default=None,
+                        help="reasoning_effort forwarded to the backend (e.g. none/low/high)")
+    parser.add_argument("--max-rounds", type=int, default=None,
+                        help="max logical model requests per run (0 disables)")
+
+
+def apply_runtime_args(args) -> None:
+    """Project CLI flags into the environment read by RunConfig.from_env()."""
+    from . import llm_proxy as lp
+
+    if getattr(args, "thinking", None):
+        os.environ[lp.ENV_THINKING] = args.thinking
+    if getattr(args, "reasoning_effort", None):
+        os.environ[lp.ENV_REASONING_EFFORT] = args.reasoning_effort
+    if getattr(args, "max_rounds", None) is not None:
+        os.environ[lp.ENV_MAX_ROUNDS] = str(args.max_rounds)
+
 # Built-in Claude Code tools that must not be used inside bounded benchmarks:
 # they either reach the internet or let the agent spawn uncontrolled subagents.
 CLAUDE_DISALLOWED_TOOLS = ",".join(
@@ -43,9 +81,21 @@ CLAUDE_DISALLOWED_TOOLS = ",".join(
 )
 
 
-def proxy_env(*, for_container: bool = True, model: str | None = None) -> dict[str, str]:
-    """Environment for Claude Code / Hermes to reach the local proxy."""
-    base = DEFAULT_BASE_URL if for_container else os.environ.get("ANTHROPIC_BASE_URL", DEFAULT_BASE_URL)
+def proxy_env(
+    *, for_container: bool = True, model: str | None = None,
+    base_url: str | None = None,
+) -> dict[str, str]:
+    """Environment for Claude Code / Hermes to reach the agent LLM endpoint."""
+    if base_url:
+        base = base_url
+    else:
+        from . import llm_proxy
+        active = llm_proxy.active_base_url()
+        # A per-run proxy always wins; otherwise keep the historical rules.
+        base = active or (
+            DEFAULT_BASE_URL if for_container
+            else os.environ.get("ANTHROPIC_BASE_URL", DEFAULT_BASE_URL)
+        )
     model = model or DEFAULT_MODEL
     env = {
         "ANTHROPIC_BASE_URL": base,
@@ -117,25 +167,55 @@ def hermes_command(
 
 def hermes_config_yaml(
     *,
-    base_url: str = DEFAULT_BASE_URL,
+    base_url: str | None = None,
     model: str = DEFAULT_MODEL,
     provider: str = DEFAULT_PROVIDER,
+    api_mode: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> str:
-    return (
-        "providers:\n"
-        f"  {provider}:\n"
-        f"    name: {provider}\n"
-        f"    base_url: {base_url}\n"
-        "    api_mode: anthropic_messages\n"
-        "    key_env: ANTHROPIC_API_KEY\n"
-        f"    default_model: {model}\n"
-        "\n"
-        "model:\n"
-        f"  provider: {provider}\n"
-        f"  model: {model}\n"
-        f"  base_url: {base_url}\n"
-        "  api_mode: anthropic_messages\n"
-    )
+    """Hermes ``config.yaml``.
+
+    ``api_mode`` defaults to the active per-run proxy's choice: an explicit
+    thinking-off run uses ``chat_completions`` so the proxy's ``enable_thinking``
+    injection applies; otherwise ``anthropic_messages`` keeps the historical
+    path. ``reasoning_effort`` writes ``agent.reasoning_effort`` (Hermes maps
+    ``none`` to ``{"enabled": false}`` for transports that honour it).
+    """
+    from . import llm_proxy
+
+    if base_url is None:
+        base_url = default_base_url()
+    if reasoning_effort is None:
+        reasoning_effort = os.environ.get(llm_proxy.ENV_REASONING_EFFORT) or ""
+        active_proxy = llm_proxy.active()
+        thinking = os.environ.get(llm_proxy.ENV_THINKING) or (
+            active_proxy.config.thinking if active_proxy else None)
+        if not reasoning_effort and thinking == "off":
+            # Makes the intent explicit in Hermes' own config; the proxy is
+            # still the component that actually enforces enable_thinking=false.
+            reasoning_effort = "none"
+    if api_mode is None:
+        api_mode = (llm_proxy.active_hermes_api_mode()
+                    or os.environ.get("ADAPTER_HERMES_API_MODE")
+                    or "anthropic_messages")
+    lines = [
+        "providers:",
+        f"  {provider}:",
+        f"    name: {provider}",
+        f"    base_url: {base_url}",
+        f"    api_mode: {api_mode}",
+        "    key_env: ANTHROPIC_API_KEY",
+        f"    default_model: {model}",
+        "",
+        "model:",
+        f"  provider: {provider}",
+        f"  model: {model}",
+        f"  base_url: {base_url}",
+        f"  api_mode: {api_mode}",
+    ]
+    if reasoning_effort:
+        lines += ["", "agent:", f"  reasoning_effort: {reasoning_effort}"]
+    return "\n".join(lines) + "\n"
 
 
 def parse_hermes_usage_file(path: str | Path) -> dict[str, Any]:

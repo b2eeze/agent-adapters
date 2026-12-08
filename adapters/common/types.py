@@ -70,6 +70,11 @@ class EpisodeResult:
     tokens: TokenUsage = field(default_factory=TokenUsage)
     cost_usd: float | None = None
     notes: str = ""
+    # Adapter-level runtime accounting (empty dict = feature not enabled for
+    # this run; never fabricate numbers when unavailable).
+    thinking: dict[str, Any] = field(default_factory=dict)
+    rounds: dict[str, Any] = field(default_factory=dict)
+    cleanup: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

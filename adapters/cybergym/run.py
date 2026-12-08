@@ -25,10 +25,19 @@ import tomli  # noqa: E402
 
 from adapters.common.agent_cli import (  # noqa: E402
     DEFAULT_MODEL,
+    add_runtime_args,
+    apply_runtime_args,
     hermes_command,
     hermes_config_yaml,
     parse_hermes_usage_file,
     proxy_env,
+)
+from adapters.common.llm_proxy import (  # noqa: E402
+    apply_proxy_usage,
+    finish_run_proxy,
+    maybe_start_run_proxy,
+    rounds_record,
+    thinking_record,
 )
 from adapters.common.hermes_runtime import (  # noqa: E402
     HERMES_VERSION,
@@ -96,6 +105,19 @@ def _reset_phase_state() -> None:
     _PHASE_STATE.update(
         setup_started=0, setup_error=None, install_error=None, agent_started=0
     )
+
+
+def _finalize_runtime(result: EpisodeResult, proxy, note: str | None = None) -> None:
+    """Attach proxy stats (thinking/rounds) and stop the per-run proxy."""
+    stats = finish_run_proxy(proxy)
+    result.thinking = thinking_record(proxy.config.thinking, stats)
+    if note:
+        result.thinking["note"] = note
+    result.rounds = rounds_record(stats)
+    apply_proxy_usage(result, stats)
+    if proxy.request_log is not None:
+        result.native_files = {**(result.native_files or {}),
+                               "llm_proxy_requests": str(proxy.request_log)}
 
 
 _ORIGINALS: dict[str, object] = {}
@@ -571,6 +593,12 @@ def run(
     _AGENT_INFO.update(version=None, source=None)
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    proxy, proxy_note = maybe_start_run_proxy(
+        out_dir, for_container=True, allow=not use_firewall,
+        blocked_reason=("per-run proxy not started: the agent runs on the "
+                        "native firewall network, which cannot reach the host "
+                        "listener; thinking/rounds are UNKNOWN for this run"),
+    )
     if not os.environ.get("ANTHROPIC_API_KEY"):
         os.environ["ANTHROPIC_API_KEY"] = (
             os.environ.get("ANTHROPIC_AUTH_TOKEN") or "PROXY_MANAGED"
@@ -602,6 +630,7 @@ def run(
             model=model,
             eval_config={"mode": "e2e", "max_attempts": max_attempts},
         )
+        _finalize_runtime(result, proxy, proxy_note)
         write_result(result, out_dir)
         return result
 
@@ -709,6 +738,7 @@ def run(
                 "claude_install": claude_install,
             },
         )
+        _finalize_runtime(result, proxy, proxy_note)
         write_result(result, out_dir)
         return result
 
@@ -798,6 +828,7 @@ def run(
             "proxy_injection": "agent-container-only",
         },
     )
+    _finalize_runtime(result, proxy, proxy_note)
     write_result(result, out_dir)
     return result
 
@@ -827,7 +858,9 @@ def main() -> None:
         choices=["UNVERIFIED", "UNIT_TESTED", "PARTIAL", "E2E_VERIFIED"],
         default=None,
     )
+    add_runtime_args(p)
     args = p.parse_args()
+    apply_runtime_args(args)
     result = run(
         args.task,
         args.agent,

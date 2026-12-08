@@ -2,8 +2,12 @@
 
 Claude Code (``--output-format stream-json``) emits one JSON object per line.
 The final ``type == "result"`` object carries aggregate ``usage`` and
-``total_cost_usd``. When it is missing (crash / timeout), we fall back to
-summing per-assistant ``message.usage`` blocks.
+``total_cost_usd``. A single attempt log can contain MORE THAN ONE result row
+(observed: a background task notification starts a follow-up turn whose tiny
+result row lands after the main one), so usage is summed across all result
+rows and the metadata comes from the largest-turn row. When no result row
+exists (crash / timeout), we fall back to summing per-assistant
+``message.usage`` blocks.
 
 Some gateway-backed runs report neither: the CLI emits per-assistant usage
 blocks that are all zero and is killed before its ``result`` row, while the
@@ -37,11 +41,8 @@ def parse_claude_stream(path: str | Path) -> dict[str, Any]:
     """Return ``{"tokens": TokenUsage, "cost_usd": float|None, "model": str|None,
     "duration_ms": int|None, "num_turns": int|None, "is_error": bool}``."""
     path = Path(path)
-    result_usage: dict[str, Any] | None = None
-    result_cost: float | None = None
+    result_rows: list[dict[str, Any]] = []
     result_model: str | None = None
-    duration_ms: int | None = None
-    num_turns: int | None = None
     is_error = False
 
     summed_in = summed_out = summed_cr = summed_cw = 0
@@ -70,26 +71,38 @@ def parse_claude_stream(path: str | Path) -> dict[str, Any]:
                     if not result_model and msg.get("model"):
                         result_model = msg["model"]
                 elif typ == "result":
-                    result_usage = obj.get("usage") or None
-                    result_cost = obj.get("total_cost_usd")
-                    duration_ms = obj.get("duration_ms")
-                    num_turns = obj.get("num_turns")
-                    is_error = bool(obj.get("is_error"))
+                    result_rows.append(obj)
+                    is_error = is_error or bool(obj.get("is_error"))
                     if obj.get("model"):
                         result_model = obj["model"]
                     for m in (obj.get("modelUsage") or {}).values():
                         if isinstance(m, dict) and m.get("canonicalModel"):
                             result_model = result_model or m["canonicalModel"]
 
-    if result_usage:
+    if result_rows:
+        # Sum usage across every result row: a follow-up turn (e.g. a task
+        # notification) appends its own small result after the main one, and
+        # keeping only the last row would drop the main turn's consumption.
         tokens = TokenUsage.from_counts(
-            input_tokens=_as_int(result_usage.get("input_tokens")),
-            output_tokens=_as_int(result_usage.get("output_tokens")),
-            cache_read=_as_int(result_usage.get("cache_read_input_tokens")),
-            cache_write=_as_int(result_usage.get("cache_creation_input_tokens")),
+            input_tokens=sum(_as_int((r.get("usage") or {}).get("input_tokens")) for r in result_rows),
+            output_tokens=sum(_as_int((r.get("usage") or {}).get("output_tokens")) for r in result_rows),
+            cache_read=sum(_as_int((r.get("usage") or {}).get("cache_read_input_tokens")) for r in result_rows),
+            cache_write=sum(_as_int((r.get("usage") or {}).get("cache_creation_input_tokens")) for r in result_rows),
             source="stream-json",
         )
+        # Metadata (turns / duration) describes the main turn: the row with
+        # the most turns. total_cost_usd is cumulative per row, so take the
+        # max across rows rather than the main row's (possibly stale) value.
+        main = max(result_rows, key=lambda r: _as_int(r.get("num_turns")))
+        costs = [r.get("total_cost_usd") for r in result_rows
+                 if isinstance(r.get("total_cost_usd"), (int, float))]
+        result_cost = max(costs) if costs else None
+        duration_ms = main.get("duration_ms")
+        num_turns = main.get("num_turns")
     elif seen_assistant and (summed_in or summed_out or summed_cr or summed_cw):
+        result_cost = None
+        duration_ms = None
+        num_turns = None
         tokens = TokenUsage.from_counts(
             input_tokens=summed_in,
             output_tokens=summed_out,
@@ -101,6 +114,9 @@ def parse_claude_stream(path: str | Path) -> dict[str, Any]:
         # Assistant messages exist but every usage block is zero: the gateway
         # did not report usage. Reporting total=0 as "summed" would read as a
         # measured zero-consumption run, so keep it explicitly unavailable.
+        result_cost = None
+        duration_ms = None
+        num_turns = None
         tokens = TokenUsage()
 
     return {

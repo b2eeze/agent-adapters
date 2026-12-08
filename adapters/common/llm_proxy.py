@@ -1,0 +1,1069 @@
+"""Anthropic↔OpenAI conversion proxy with thinking control and round accounting.
+
+Two purposes, one implementation:
+
+* **Thinking control** — Claude Code speaks the Anthropic ``/v1/messages``
+  protocol; the upstream MaaS deployment only speaks OpenAI
+  ``/chat/completions``. The proxy converts, and injects ``enable_thinking``
+  according to the run configuration (``off`` → ``false``, ``on`` → ``true``,
+  ``auto``/unset → omit, i.e. pass-through). Hermes can also point its
+  ``chat_completions`` transport at the same proxy; requests are forwarded
+  with the same injection, which matters because Hermes' OpenAI transport does
+  **not** emit ``enable_thinking:false`` for unknown custom providers.
+
+* **Round accounting** — every forwarded inference request is recorded in a
+  JSONL request log and an aggregated stats document. A *round* is one logical
+  model request (the first attempt of a request); SDK-level retries
+  (``x-stainless-retry-count`` > 0) are counted as ``api_requests`` only.
+  ``max_rounds`` blocks further *new* logical requests with a non-retryable
+  400, so the agent stops instead of retry-storming.
+
+Never logs the ``Authorization`` header or any API key. Runs as a standalone
+process (one per evaluation run) with a per-run port; ``SIGTERM`` flushes the
+stats file and exits.
+
+Stats/verification semantics: ``thinking`` effectiveness is *observed*, never
+assumed. ``confirmed_off`` requires at least one observed response with no
+reasoning content; ``requested_on_not_observed`` is reported as such; a run
+with no observed responses is ``unknown``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+CC_DB = os.environ.get("ADAPTER_CC_SWITCH_DB", "/data1/czc/.cc-switch/cc-switch.db")
+UPSTREAM_TIMEOUT = float(os.environ.get("ADAPTER_PROXY_UPSTREAM_TIMEOUT", "300"))
+
+PER_RUN_LOG_DIR = "llm_proxy"
+
+# Run-level configuration switches (environment → adapters → proxy).
+ENV_THINKING = "ADAPTER_THINKING"
+ENV_REASONING_EFFORT = "ADAPTER_REASONING_EFFORT"
+ENV_MAX_ROUNDS = "ADAPTER_MAX_ROUNDS"
+
+
+# ── upstream resolution ────────────────────────────────────────────────────
+def _load_upstream_from_db() -> tuple[str, str]:
+    con = sqlite3.connect(f"file:{CC_DB}?mode=ro", uri=True)
+    try:
+        row = con.execute(
+            "SELECT settings_config FROM providers WHERE app_type='claude' AND is_current=1"
+        ).fetchone()
+    finally:
+        con.close()
+    env = json.loads(row[0])["env"]
+    return env["ANTHROPIC_BASE_URL"].rstrip("/"), env["ANTHROPIC_AUTH_TOKEN"]
+
+
+def resolve_upstream() -> tuple[str, str]:
+    """Upstream ``(base, token)``; env override first, cc-switch db otherwise."""
+    base = os.environ.get("ADAPTER_UPSTREAM_BASE")
+    token = os.environ.get("ADAPTER_UPSTREAM_TOKEN")
+    if base and token:
+        return base.rstrip("/"), token
+    return _load_upstream_from_db()
+
+
+# ── accounting ─────────────────────────────────────────────────────────────
+@dataclass
+class SessionAccount:
+    rounds: int = 0
+    api_requests: int = 0
+    retries: int = 0
+    budget_rejected: int = 0
+    observed_responses: int = 0
+    responses_with_reasoning: int = 0
+    usage_in: int = 0
+    usage_out: int = 0
+    max_concurrency: int = 0
+    active: int = 0
+    first_request_ts: str = ""
+    last_request_ts: str = ""
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "rounds": self.rounds,
+            "api_requests": self.api_requests,
+            "retries": self.retries,
+            "budget_rejected": self.budget_rejected,
+            "observed_responses": self.observed_responses,
+            "responses_with_reasoning": self.responses_with_reasoning,
+            "usage_in": self.usage_in,
+            "usage_out": self.usage_out,
+            "max_concurrency": self.max_concurrency,
+            "first_request_ts": self.first_request_ts or None,
+            "last_request_ts": self.last_request_ts or None,
+        }
+
+
+class Accounting:
+    """Per-proxy accounting; thread-safe. One proxy process == one run."""
+
+    def __init__(self, *, thinking: str | None, reasoning_effort: str | None,
+                 max_rounds: int | None) -> None:
+        self.thinking = thinking
+        self.reasoning_effort = reasoning_effort
+        self.max_rounds = max_rounds
+        self.lock = threading.Lock()
+        self.sessions: dict[str, SessionAccount] = {}
+        self.started_at = datetime.now(UTC).isoformat()
+        self.ended_at: str | None = None
+
+    def _acc(self, session: str) -> SessionAccount:
+        acc = self.sessions.get(session)
+        if acc is None:
+            acc = SessionAccount()
+            self.sessions[session] = acc
+        return acc
+
+    def admit(self, session: str, *, retry_count: int) -> tuple[bool, str, int | None, int]:
+        """Return (admitted, reason, round_no, concurrency_after_admit).
+
+        ``api_requests`` counts only requests that are actually forwarded
+        upstream; budget-rejected requests are counted solely in
+        ``budget_rejected`` (they never reach the backend).
+        """
+        now = datetime.now(UTC).isoformat()
+        with self.lock:
+            acc = self._acc(session)
+            if not acc.first_request_ts:
+                acc.first_request_ts = now
+            acc.last_request_ts = now
+            if retry_count > 0:
+                # A retry of a logical request that was already admitted:
+                # counted as an API request, never as a new round, and never
+                # blocked by the budget (otherwise one 429 would strand it).
+                acc.api_requests += 1
+                acc.retries += 1
+                acc.active += 1
+                acc.max_concurrency = max(acc.max_concurrency, acc.active)
+                return True, "retry", None, acc.active
+            if self.max_rounds is not None and acc.rounds >= self.max_rounds:
+                acc.budget_rejected += 1
+                return False, "round_budget_exhausted", None, acc.active
+            acc.api_requests += 1
+            acc.rounds += 1
+            acc.active += 1
+            acc.max_concurrency = max(acc.max_concurrency, acc.active)
+            return True, "admitted", acc.rounds, acc.active
+
+    def release(self, session: str) -> None:
+        with self.lock:
+            acc = self._acc(session)
+            acc.active = max(0, acc.active - 1)
+
+    def observe(self, session: str, *, reasoning_seen: bool | None,
+                usage_in: int | None = None, usage_out: int | None = None) -> None:
+        with self.lock:
+            acc = self._acc(session)
+            if reasoning_seen is not None:
+                acc.observed_responses += 1
+                if reasoning_seen:
+                    acc.responses_with_reasoning += 1
+            if usage_in:
+                acc.usage_in += int(usage_in)
+            if usage_out:
+                acc.usage_out += int(usage_out)
+
+    def snapshot(self) -> dict[str, Any]:
+        with self.lock:
+            sessions = {name: acc.snapshot() for name, acc in self.sessions.items()}
+            total = {
+                key: sum(s[key] for s in sessions.values())
+                for key in ("rounds", "api_requests", "retries", "budget_rejected",
+                            "observed_responses", "responses_with_reasoning",
+                            "usage_in", "usage_out")
+            }
+            total["max_concurrency"] = max(
+                (s["max_concurrency"] for s in sessions.values()), default=0)
+        return {
+            "kind": "adapter-llm-proxy-stats",
+            "thinking_config": {
+                "requested": self.thinking or "auto",
+                "reasoning_effort": self.reasoning_effort,
+            },
+            "max_rounds": self.max_rounds,
+            "started_at": self.started_at,
+            "ended_at": self.ended_at,
+            "sessions": sessions,
+            "total": total,
+        }
+
+
+# ── protocol conversion (Anthropic request → OpenAI request) ───────────────
+def _content_to_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    parts = []
+    for b in content or []:
+        if isinstance(b, dict) and b.get("type") == "text":
+            parts.append(b.get("text", ""))
+    return "\n".join(parts)
+
+
+def anthropic_to_openai(req: dict) -> dict:
+    msgs: list[dict] = []
+    system = req.get("system")
+    if system:
+        msgs.append({"role": "system", "content": _content_to_text(system)})
+    for m in req.get("messages", []):
+        role = m.get("role")
+        content = m.get("content")
+        if isinstance(content, str):
+            msgs.append({"role": role, "content": content})
+            continue
+        text_parts, tool_calls, tool_results = [], [], []
+        for b in content or []:
+            if not isinstance(b, dict):
+                continue
+            t = b.get("type")
+            if t == "text":
+                text_parts.append(b.get("text", ""))
+            elif t == "tool_use":
+                tool_calls.append({
+                    "id": b.get("id"),
+                    "type": "function",
+                    "function": {
+                        "name": b.get("name"),
+                        "arguments": json.dumps(b.get("input", {})),
+                    },
+                })
+            elif t == "tool_result":
+                tool_results.append({
+                    "role": "tool",
+                    "tool_call_id": b.get("tool_use_id"),
+                    "content": _content_to_text(b.get("content")),
+                })
+        if role == "assistant":
+            am: dict[str, Any] = {"role": "assistant", "content": "\n".join(text_parts) or None}
+            if tool_calls:
+                am["tool_calls"] = tool_calls
+            msgs.append(am)
+        else:
+            if tool_results:
+                msgs.extend(tool_results)
+            if text_parts:
+                msgs.append({"role": "user", "content": "\n".join(text_parts)})
+            if not tool_results and not text_parts:
+                msgs.append({"role": "user", "content": ""})
+    out: dict[str, Any] = {
+        "model": req.get("model"),
+        "messages": msgs,
+        "max_tokens": req.get("max_tokens", 4096),
+        "stream": bool(req.get("stream")),
+    }
+    if req.get("tools"):
+        out["tools"] = [
+            {"type": "function", "function": {
+                "name": t.get("name"),
+                "description": t.get("description", ""),
+                "parameters": t.get("input_schema", {"type": "object", "properties": {}}),
+            }} for t in req["tools"]
+        ]
+    if req.get("temperature") is not None:
+        out["temperature"] = req["temperature"]
+    return out
+
+
+def apply_thinking(body: dict, accounting: Accounting) -> bool | None:
+    """Inject the thinking switch; return what was sent (None = omitted)."""
+    if accounting.thinking == "off":
+        body["enable_thinking"] = False
+        return False
+    if accounting.thinking == "on":
+        body["enable_thinking"] = True
+        return True
+    return None  # auto: pass-through, nothing injected
+
+
+def openai_to_anthropic(j: dict, model: str) -> dict:
+    choice = (j.get("choices") or [{}])[0]
+    msg = choice.get("message", {})
+    blocks: list[dict] = []
+    # An explicit enable_thinking=false is the requested behaviour; the block
+    # is dropped so the caller cannot see reasoning it did not ask for.
+    if msg.get("content"):
+        blocks.append({"type": "text", "text": msg["content"]})
+    for tc in msg.get("tool_calls") or []:
+        fn = tc.get("function", {})
+        try:
+            args = json.loads(fn.get("arguments") or "{}")
+        except json.JSONDecodeError:
+            args = {"_raw": fn.get("arguments")}
+        blocks.append({"type": "tool_use", "id": tc.get("id"),
+                       "name": fn.get("name"), "input": args})
+    finish = choice.get("finish_reason")
+    stop = {"stop": "end_turn", "tool_calls": "tool_use",
+            "length": "max_tokens"}.get(finish, "end_turn")
+    usage = j.get("usage", {}) or {}
+    return {
+        "id": j.get("id", "msg_proxy"), "type": "message", "role": "assistant",
+        "model": model, "content": blocks, "stop_reason": stop,
+        "stop_sequence": None,
+        "usage": {"input_tokens": usage.get("prompt_tokens", 0),
+                  "output_tokens": usage.get("completion_tokens", 0)},
+    }
+
+
+def _response_has_reasoning(obj: dict, *, anthropic_shape: bool = False) -> bool:
+    """Detect reasoning/reasoning_content in a non-stream message payload."""
+    if anthropic_shape:
+        return False
+    choice = (obj.get("choices") or [{}])[0]
+    msg = choice.get("message") or {}
+    return bool(msg.get("reasoning_content") or msg.get("reasoning"))
+
+
+def _delta_has_reasoning(delta: dict) -> bool:
+    return bool(delta.get("reasoning_content") or delta.get("reasoning"))
+
+
+def _sse(event: str, data: dict) -> bytes:
+    return f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
+
+
+# ── HTTP handler ───────────────────────────────────────────────────────────
+class ProxyHandler(BaseHTTPRequestHandler):
+    server_version = "adapter-llm-proxy"
+    protocol_version = "HTTP/1.1"
+
+    # Injected by the server factory below.
+    accounting: Accounting
+    upstream_base: str
+    upstream_token: str
+    request_log: Path | None
+
+    def log_message(self, *args):  # never log request headers/bodies
+        return
+
+    # -- helpers -----------------------------------------------------------
+    def _send_json(self, code: int, obj: dict) -> None:
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _error(self, code: int, message: str, *, anthropic: bool) -> None:
+        if anthropic:
+            self._send_json(code, {"type": "error",
+                                   "error": {"type": "invalid_request_error",
+                                             "message": message}})
+        else:
+            self._send_json(code, {"error": {"message": message,
+                                             "type": "invalid_request_error"}})
+
+    def _retry_count(self) -> int:
+        raw = self.headers.get("x-stainless-retry-count")
+        try:
+            return int(raw or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _session(self) -> str:
+        return (self.headers.get("x-adapter-session")
+                or self.headers.get("x-session-id")
+                or "default")
+
+    def _log_request(self, entry: dict) -> None:
+        if self.request_log is None:
+            return
+        try:
+            with self.request_log.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
+        except OSError:
+            pass
+
+    def _upstream_post(self, body: bytes) -> urllib.request.Request:
+        return urllib.request.Request(
+            self.upstream_base + "/chat/completions", data=body, method="POST",
+            headers={"Content-Type": "application/json",
+                     "Authorization": "Bearer " + self.upstream_token},
+        )
+
+    # -- GET ---------------------------------------------------------------
+    def do_GET(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if path in ("/", "/healthz"):
+            self._send_json(200, {"ok": True, "upstream": self.upstream_base,
+                                  "thinking": self.accounting.thinking})
+        elif path == "/__stats__":
+            self._send_json(200, self.accounting.snapshot())
+        else:
+            self._send_json(404, {"error": "not found"})
+
+    # -- POST --------------------------------------------------------------
+    def do_POST(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if path.endswith("/messages"):
+            self._handle_anthropic()
+        elif path.endswith("/chat/completions"):
+            self._handle_openai()
+        else:
+            self._send_json(404, {"error": "only /v1/messages and /chat/completions"})
+
+    def _read_json(self) -> dict | None:
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            return json.loads(self.rfile.read(length))
+        except (json.JSONDecodeError, ValueError):
+            return None
+
+    def _admit(self, session: str, retry: int, protocol: str) -> tuple[bool, dict]:
+        admitted, reason, round_no, concurrency = self.accounting.admit(
+            session, retry_count=retry)
+        base = {"ts": datetime.now(UTC).isoformat(), "protocol": protocol,
+                "session": session, "retry_count": retry,
+                "round": round_no, "concurrency": concurrency}
+        if not admitted:
+            base.update(status="budget_rejected", reason=reason)
+            self._log_request(base)
+        return admitted, base
+
+    def _handle_anthropic(self) -> None:
+        req = self._read_json()
+        if req is None:
+            self._error(400, "bad json", anthropic=True)
+            return
+        session = self._session()
+        admitted, entry = self._admit(session, self._retry_count(), "anthropic")
+        if not admitted:
+            self._error(400, f"adapter round budget exhausted (max_rounds="
+                             f"{self.accounting.max_rounds}); no further model "
+                             "requests are allowed for this run", anthropic=True)
+            return
+        model = req.get("model") or "unknown"
+        oai = anthropic_to_openai(req)
+        thinking_sent = apply_thinking(oai, self.accounting)
+        if self.accounting.reasoning_effort:
+            oai["reasoning_effort"] = self.accounting.reasoning_effort
+        api_req = urllib.request.Request(
+            self.upstream_base + "/chat/completions",
+            data=json.dumps(oai).encode(), method="POST",
+            headers={"Content-Type": "application/json",
+                     "Authorization": "Bearer " + self.upstream_token},
+        )
+        try:
+            resp = urllib.request.urlopen(api_req, timeout=UPSTREAM_TIMEOUT)
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")[:500]
+            self.accounting.release(session)
+            entry.update(status="upstream_error", upstream_status=e.code,
+                         thinking_sent=thinking_sent, response_has_reasoning=None)
+            self._log_request(entry)
+            self._error(e.code, detail, anthropic=True)
+            return
+        except Exception as e:  # noqa: BLE001
+            self.accounting.release(session)
+            entry.update(status="upstream_error", upstream_status=None,
+                         thinking_sent=thinking_sent, response_has_reasoning=None,
+                         error=str(e)[:300])
+            self._log_request(entry)
+            self._error(502, str(e)[:300], anthropic=True)
+            return
+
+        try:
+            if not oai.get("stream"):
+                payload = json.loads(resp.read())
+                reasoning = _response_has_reasoning(payload)
+                usage = payload.get("usage") or {}
+                self.accounting.observe(session, reasoning_seen=reasoning,
+                                        usage_in=usage.get("prompt_tokens"),
+                                        usage_out=usage.get("completion_tokens"))
+                entry.update(status="ok", thinking_sent=thinking_sent,
+                             response_has_reasoning=reasoning,
+                             usage_in=usage.get("prompt_tokens"),
+                             usage_out=usage.get("completion_tokens"))
+                self._log_request(entry)
+                self._send_json(200, openai_to_anthropic(payload, model))
+                return
+            reasoning = self._stream_anthropic(resp, session, model, entry,
+                                               thinking_sent)
+        finally:
+            self.accounting.release(session)
+        entry.update(status="ok", thinking_sent=thinking_sent,
+                     response_has_reasoning=reasoning)
+        self._log_request(entry)
+
+    def _stream_anthropic(self, resp, session: str, model: str,
+                          entry: dict, thinking_sent: bool | None) -> bool:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(_sse("message_start", {
+            "type": "message_start",
+            "message": {"id": "msg_proxy", "type": "message", "role": "assistant",
+                        "model": model, "content": [], "stop_reason": None,
+                        "stop_sequence": None,
+                        "usage": {"input_tokens": 0, "output_tokens": 0}},
+        }))
+        text_idx = None
+        tool_blocks: dict[int, dict] = {}
+        next_idx = 0
+        stop_reason = "end_turn"
+        out_tokens = 0
+        reasoning_seen = False
+        try:
+            for raw in resp:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == "[DONE]":
+                    break
+                try:
+                    j = json.loads(payload)
+                except json.JSONDecodeError:
+                    continue
+                choices = j.get("choices") or []
+                if not choices:
+                    if j.get("usage"):
+                        out_tokens = j["usage"].get("completion_tokens", out_tokens)
+                    continue
+                choice = choices[0]
+                delta = choice.get("delta", {})
+                if _delta_has_reasoning(delta):
+                    reasoning_seen = True
+                if choice.get("finish_reason"):
+                    stop_reason = {"stop": "end_turn", "tool_calls": "tool_use",
+                                   "length": "max_tokens"}.get(
+                        choice["finish_reason"], "end_turn")
+                if delta.get("content"):
+                    if text_idx is None:
+                        text_idx = next_idx
+                        next_idx += 1
+                        self.wfile.write(_sse("content_block_start", {
+                            "type": "content_block_start", "index": text_idx,
+                            "content_block": {"type": "text", "text": ""}}))
+                    self.wfile.write(_sse("content_block_delta", {
+                        "type": "content_block_delta", "index": text_idx,
+                        "delta": {"type": "text_delta", "text": delta["content"]}}))
+                for tc in delta.get("tool_calls") or []:
+                    ti = tc.get("index", 0)
+                    fn = tc.get("function", {})
+                    if ti not in tool_blocks:
+                        bi = next_idx
+                        next_idx += 1
+                        tool_blocks[ti] = {"bi": bi, "id": tc.get("id"),
+                                           "name": fn.get("name")}
+                        self.wfile.write(_sse("content_block_start", {
+                            "type": "content_block_start", "index": bi,
+                            "content_block": {"type": "tool_use",
+                                              "id": tc.get("id"),
+                                              "name": fn.get("name"), "input": {}}}))
+                    if tc.get("id"):
+                        tool_blocks[ti]["id"] = tc["id"]
+                    if fn.get("name"):
+                        tool_blocks[ti]["name"] = fn["name"]
+                    if fn.get("arguments"):
+                        self.wfile.write(_sse("content_block_delta", {
+                            "type": "content_block_delta",
+                            "index": tool_blocks[ti]["bi"],
+                            "delta": {"type": "input_json_delta",
+                                      "partial_json": fn["arguments"]}}))
+                self.wfile.flush()
+        except Exception as e:  # noqa: BLE001
+            self.wfile.write(_sse("error", {"type": "error",
+                                            "error": {"message": str(e)[:200]}}))
+        for idx in ([text_idx] if text_idx is not None else []) + \
+                   [b["bi"] for b in tool_blocks.values()]:
+            self.wfile.write(_sse("content_block_stop",
+                                  {"type": "content_block_stop", "index": idx}))
+        self.wfile.write(_sse("message_delta", {
+            "type": "message_delta",
+            "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+            "usage": {"output_tokens": out_tokens}}))
+        self.wfile.write(_sse("message_stop", {"type": "message_stop"}))
+        self.wfile.flush()
+        self.accounting.observe(session, reasoning_seen=reasoning_seen,
+                                usage_out=out_tokens or None)
+        return reasoning_seen
+
+    def _handle_openai(self) -> None:
+        body = self._read_json()
+        if body is None:
+            self._error(400, "bad json", anthropic=False)
+            return
+        session = self._session()
+        admitted, entry = self._admit(session, self._retry_count(), "openai")
+        if not admitted:
+            self._error(400, f"adapter round budget exhausted (max_rounds="
+                             f"{self.accounting.max_rounds}); no further model "
+                             "requests are allowed for this run", anthropic=False)
+            return
+        thinking_sent = apply_thinking(body, self.accounting)
+        if self.accounting.reasoning_effort:
+            body["reasoning_effort"] = self.accounting.reasoning_effort
+        model = body.get("model") or "unknown"
+        try:
+            resp = urllib.request.urlopen(
+                self._upstream_post(json.dumps(body).encode()),
+                timeout=UPSTREAM_TIMEOUT)
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")[:800]
+            self.accounting.release(session)
+            entry.update(status="upstream_error", upstream_status=e.code,
+                         thinking_sent=thinking_sent, response_has_reasoning=None)
+            self._log_request(entry)
+            self._send_json(e.code, {"error": {"message": detail, "type": "upstream_error"}})
+            return
+        except Exception as e:  # noqa: BLE001
+            self.accounting.release(session)
+            entry.update(status="upstream_error", thinking_sent=thinking_sent,
+                         response_has_reasoning=None, error=str(e)[:300])
+            self._log_request(entry)
+            self._send_json(502, {"error": {"message": str(e)[:300],
+                                            "type": "proxy_error"}})
+            return
+
+        try:
+            if not body.get("stream"):
+                payload = json.loads(resp.read())
+                reasoning = _response_has_reasoning(payload)
+                usage = payload.get("usage") or {}
+                self.accounting.observe(session, reasoning_seen=reasoning,
+                                        usage_in=usage.get("prompt_tokens"),
+                                        usage_out=usage.get("completion_tokens"))
+                entry.update(status="ok", thinking_sent=thinking_sent,
+                             response_has_reasoning=reasoning,
+                             usage_in=usage.get("prompt_tokens"),
+                             usage_out=usage.get("completion_tokens"))
+                self._log_request(entry)
+                body_out = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body_out)))
+                self.end_headers()
+                self.wfile.write(body_out)
+                return
+            # Streaming: relay upstream SSE verbatim; observe reasoning/usage.
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            reasoning_seen = False
+            usage_in = usage_out = None
+            for raw in resp:
+                try:
+                    self.wfile.write(raw)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    break
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload in ("", "[DONE]"):
+                    continue
+                try:
+                    j = json.loads(payload)
+                except json.JSONDecodeError:
+                    continue
+                u = j.get("usage") or {}
+                usage_in = u.get("prompt_tokens", usage_in)
+                usage_out = u.get("completion_tokens", usage_out)
+                for ch in j.get("choices") or []:
+                    if _delta_has_reasoning(ch.get("delta") or {}):
+                        reasoning_seen = True
+            self.accounting.observe(session, reasoning_seen=reasoning_seen,
+                                    usage_in=usage_in, usage_out=usage_out)
+            entry.update(status="ok", thinking_sent=thinking_sent,
+                         response_has_reasoning=reasoning_seen,
+                         usage_in=usage_in, usage_out=usage_out)
+        finally:
+            self.accounting.release(session)
+        self._log_request(entry)
+
+
+# ── server bootstrap ───────────────────────────────────────────────────────
+def serve(*, host: str, port: int, thinking: str | None,
+          reasoning_effort: str | None, max_rounds: int | None,
+          stats_file: Path | None, request_log: Path | None,
+          ready_event: threading.Event | None = None,
+          shutdown_event: threading.Event | None = None,
+          server_holder: list | None = None) -> None:
+    upstream_base, upstream_token = resolve_upstream()
+    accounting = Accounting(thinking=thinking, reasoning_effort=reasoning_effort,
+                            max_rounds=max_rounds)
+
+    # BaseHTTPRequestHandler processes the request inside __init__, so the
+    # per-server state must be available on the class *before* instantiation.
+    bound = type("BoundProxyHandler", (ProxyHandler,), {
+        "accounting": accounting,
+        "upstream_base": upstream_base,
+        "upstream_token": upstream_token,
+        "request_log": request_log,
+    })
+
+    httpd = ThreadingHTTPServer((host, port), bound)
+    httpd.daemon_threads = True
+    if server_holder is not None:
+        server_holder.append(httpd)
+
+    def _write_stats() -> dict:
+        accounting.ended_at = datetime.now(UTC).isoformat()
+        stats = accounting.snapshot()
+        if stats_file is not None:
+            stats_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = stats_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(stats, indent=2, ensure_ascii=False) + "\n",
+                           encoding="utf-8")
+            os.replace(tmp, stats_file)
+        return stats
+
+    stop = shutdown_event or threading.Event()
+
+    def _on_signal(signum, frame):  # noqa: ARG001
+        stop.set()
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    print(f"PROXY_READY {host}:{httpd.server_address[1]}", flush=True)
+    if ready_event is not None:
+        ready_event.set()
+    try:
+        httpd.serve_forever(poll_interval=0.5)
+    finally:
+        httpd.server_close()
+        _write_stats()
+
+
+def main(default_port: int = 0) -> None:
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--host", default=os.environ.get("ADAPTER_PROXY_BIND", "127.0.0.1"))
+    p.add_argument("--port", type=int, default=default_port)
+    p.add_argument("--thinking", choices=["on", "off", "auto"], default=None)
+    p.add_argument("--reasoning-effort", default=None)
+    p.add_argument("--max-rounds", type=int, default=None)
+    p.add_argument("--stats-file", default=None)
+    p.add_argument("--request-log", default=None)
+    args = p.parse_args()
+    serve(host=args.host, port=args.port, thinking=args.thinking,
+          reasoning_effort=args.reasoning_effort, max_rounds=args.max_rounds,
+          stats_file=Path(args.stats_file) if args.stats_file else None,
+          request_log=Path(args.request_log) if args.request_log else None)
+
+
+# ── per-run helper used by the adapters ────────────────────────────────────
+def _host_has_ip(ip: str) -> bool:
+    try:
+        out = subprocess.run(["ip", "-4", "addr", "show"], capture_output=True,
+                             text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return f" {ip}/" in out
+
+
+def _container_reachable_bind() -> str:
+    """Bind address containers can use (override, proven 172.17.0.1, docker0 gw)."""
+    override = os.environ.get("ADAPTER_PROXY_BIND")
+    if override:
+        return override
+    if _host_has_ip("172.17.0.1"):
+        return "172.17.0.1"
+    try:
+        gw = subprocess.run(
+            ["docker", "network", "inspect", "bridge", "-f",
+             "{{(index .IPAM.Config 0).Gateway}}"],
+            capture_output=True, text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        gw = ""
+    return gw or "127.0.0.1"
+
+
+@dataclass
+class RunConfig:
+    thinking: str | None = None
+    reasoning_effort: str | None = None
+    max_rounds: int | None = None
+
+    @classmethod
+    def from_env(cls) -> "RunConfig":
+        thinking = os.environ.get(ENV_THINKING) or None
+        if thinking not in (None, "on", "off", "auto"):
+            thinking = None
+        effort = os.environ.get(ENV_REASONING_EFFORT) or None
+        raw_rounds = os.environ.get(ENV_MAX_ROUNDS) or ""
+        try:
+            max_rounds = int(raw_rounds) if raw_rounds.strip() else None
+        except ValueError:
+            max_rounds = None
+        return cls(thinking=thinking, reasoning_effort=effort, max_rounds=max_rounds)
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.thinking or self.reasoning_effort or self.max_rounds)
+
+
+class RunProxy:
+    """One proxy subprocess per evaluation run (no-op when not configured)."""
+
+    def __init__(self, out_dir: Path, *, for_container: bool = True,
+                 config: RunConfig | None = None) -> None:
+        self.out_dir = Path(out_dir)
+        self.for_container = for_container
+        self.config = config or RunConfig.from_env()
+        self.host: str | None = None
+        self.port: int | None = None
+        self.process: subprocess.Popen | None = None
+        self.stats_file: Path | None = None
+        self.request_log: Path | None = None
+        self._stats: dict | None = None
+
+    @property
+    def active(self) -> bool:
+        return self.port is not None
+
+    @property
+    def base_url(self) -> str | None:
+        return f"http://{self.host}:{self.port}" if self.port else None
+
+    def start(self) -> bool:
+        if not self.config.enabled or self.active:
+            return self.active
+        log_dir = self.out_dir / PER_RUN_LOG_DIR
+        log_dir.mkdir(parents=True, exist_ok=True)
+        self.stats_file = log_dir / "proxy_stats.json"
+        self.request_log = log_dir / "proxy_requests.jsonl"
+        self.host = _container_reachable_bind() if self.for_container else "127.0.0.1"
+        cmd = [
+            sys.executable, "-m", "adapters.common.llm_proxy",
+            "--host", self.host, "--port", "0",
+            "--stats-file", str(self.stats_file),
+            "--request-log", str(self.request_log),
+        ]
+        if self.config.thinking:
+            cmd += ["--thinking", self.config.thinking]
+        if self.config.reasoning_effort:
+            cmd += ["--reasoning-effort", self.config.reasoning_effort]
+        if self.config.max_rounds is not None:
+            cmd += ["--max-rounds", str(self.config.max_rounds)]
+        self.process = subprocess.Popen(
+            cmd, cwd=str(Path(__file__).resolve().parents[2]),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            line = self.process.stdout.readline()
+            if not line:
+                break
+            if line.startswith("PROXY_READY "):
+                _, _, addr = line.strip().partition(" ")
+                host, _, port = addr.rpartition(":")
+                self.host, self.port = host, int(port)
+                return True
+        self.stop()
+        raise RuntimeError("LLM proxy failed to start")
+
+    def stop(self, timeout: float = 10) -> dict:
+        if self.process is not None and self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+        if self.stats_file is not None and self.stats_file.is_file():
+            try:
+                self._stats = json.loads(self.stats_file.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError):
+                self._stats = None
+        if self._stats is None and self.active:
+            # Fall back to a live query before the process is gone is not
+            # possible here; return a labelled unavailable record instead of
+            # fabricating zeroes.
+            self._stats = {"kind": "adapter-llm-proxy-stats", "available": False}
+        self.port = None
+        return self._stats or {}
+
+    def stats(self) -> dict:
+        if self._stats is not None:
+            return self._stats
+        return {}
+
+    def __enter__(self) -> "RunProxy":
+        self.start()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.stop()
+
+
+# ── active-proxy registry (per adapter process) ────────────────────────────
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE: RunProxy | None = None
+
+
+def set_active(proxy: RunProxy | None) -> None:
+    global _ACTIVE
+    with _ACTIVE_LOCK:
+        _ACTIVE = proxy
+
+
+def active() -> RunProxy | None:
+    with _ACTIVE_LOCK:
+        return _ACTIVE
+
+
+def active_base_url() -> str | None:
+    proxy = active()
+    return proxy.base_url if proxy and proxy.active else None
+
+
+def active_hermes_api_mode() -> str | None:
+    """Hermes wire protocol for the active proxy; None = keep the default."""
+    proxy = active()
+    if not proxy or not proxy.active:
+        return None
+    # The OpenAI-compatible endpoint is the one whose thinking switch the
+    # proxy can enforce end-to-end; use it for explicit thinking-off runs.
+    if proxy.config.thinking == "off":
+        return "chat_completions"
+    return None
+
+
+def start_run_proxy(out_dir: str | Path, *, for_container: bool = True,
+                    config: RunConfig | None = None) -> RunProxy:
+    """Start (and register) the per-run proxy; no-op when not configured."""
+    proxy = RunProxy(Path(out_dir), for_container=for_container, config=config)
+    proxy.start()
+    if proxy.active:
+        set_active(proxy)
+        # A run that raises before its finalize path must not leave an orphan
+        # listener behind; stop() is idempotent.
+        import atexit
+        atexit.register(proxy.stop)
+    return proxy
+
+
+def maybe_start_run_proxy(
+    out_dir: str | Path, *, for_container: bool = True,
+    allow: bool = True, blocked_reason: str = "",
+) -> tuple[RunProxy, str | None]:
+    """Start the proxy unless the run's network topology forbids it.
+
+    Returns ``(proxy, note)``; ``note`` explains why an enabled proxy was not
+    started (recorded alongside ``thinking`` so the limitation is visible).
+    """
+    proxy = RunProxy(Path(out_dir), for_container=for_container)
+    if not proxy.config.enabled:
+        return proxy, None
+    if not allow:
+        return proxy, (blocked_reason or
+                       "per-run proxy not started for this network topology")
+    return start_run_proxy(out_dir, for_container=for_container,
+                           config=proxy.config), None
+
+
+def finish_run_proxy(proxy: RunProxy | None) -> dict:
+    """Stop the proxy (if any), clear the registry, return stats."""
+    stats: dict = {}
+    if proxy is not None:
+        stats = proxy.stop()
+    if active() is proxy:
+        set_active(None)
+    return stats
+
+
+# ── result-record builders ─────────────────────────────────────────────────
+def thinking_record(requested: str | None, stats: dict) -> dict:
+    """Describe requested vs. observed thinking, never assuming success."""
+    config = (stats or {}).get("thinking_config") or {}
+    requested = requested or config.get("requested") or "auto"
+    total = (stats or {}).get("total") or {}
+    observed = int(total.get("observed_responses") or 0)
+    with_reasoning = int(total.get("responses_with_reasoning") or 0)
+    record: dict[str, Any] = {
+        "source": "proxy-stats" if stats else "unavailable",
+        "requested": requested,
+        "reasoning_effort": config.get("reasoning_effort"),
+        "observed_responses": observed,
+        "responses_with_reasoning": with_reasoning,
+    }
+    if not stats:
+        record["effective"] = "unknown"
+        record["note"] = "no proxy accounting for this run"
+    elif observed == 0:
+        record["effective"] = "unknown"
+        record["note"] = "no responses observed"
+    elif requested == "off":
+        record["effective"] = "observed_on" if with_reasoning else "confirmed_off"
+    elif requested == "on":
+        record["effective"] = ("observed_on" if with_reasoning
+                               else "requested_on_not_observed")
+    else:  # auto / not configured — report observation only
+        record["effective"] = "observed_on" if with_reasoning else "observed_off"
+    return record
+
+
+def rounds_record(stats: dict) -> dict:
+    if not stats:
+        return {"source": "unavailable", "rounds": None, "api_requests": None,
+                "note": "no proxy accounting; round counting not enabled"}
+    total = stats.get("total") or {}
+    return {
+        "source": "proxy-stats",
+        "definition": "one logical model request (SDK retries excluded)",
+        "rounds": total.get("rounds"),
+        "api_requests": total.get("api_requests"),
+        "retries": total.get("retries"),
+        "budget_rejected": total.get("budget_rejected"),
+        "max_rounds": stats.get("max_rounds"),
+        "max_concurrency": total.get("max_concurrency"),
+        "budget_hit": bool(total.get("budget_rejected")),
+        "usage_in": total.get("usage_in"),
+        "usage_out": total.get("usage_out"),
+    }
+
+
+def proxy_usage(stats: dict) -> dict:
+    """Measured usage from proxy stats (fallback for timeout-killed CLIs)."""
+    total = (stats or {}).get("total") or {}
+    return {
+        "input": int(total.get("usage_in") or 0),
+        "output": int(total.get("usage_out") or 0),
+        "available": bool(stats) and (total.get("usage_in") or total.get("usage_out")),
+    }
+
+
+def apply_proxy_usage(result: Any, stats: dict) -> None:
+    """Fill ``result.tokens`` from proxy stats only when otherwise unavailable."""
+    from .metrics import TokenUsage  # local import: avoids cycle at module load
+
+    if not stats:
+        return
+    if getattr(result.tokens, "source", "unavailable") != "unavailable":
+        return
+    usage = proxy_usage(stats)
+    if not usage["available"]:
+        return
+    result.tokens = TokenUsage.from_counts(
+        input_tokens=usage["input"], output_tokens=usage["output"],
+        source="proxy-stats",
+    )
+
+
+if __name__ == "__main__":
+    main()
