@@ -122,8 +122,8 @@ HERMES_RUNTIME = Path(
 
 # Allow-list, never --dangerously-skip-permissions: the agent must stay inside
 # the task container's shell/file surface, with the permission gate intact.
-CLAUDE_ALLOWED_TOOLS = "Bash,Read,Write,Edit,Glob,Grep"
-HERMES_TOOLSETS = "terminal,file"
+CLAUDE_ALLOWED_TOOLS = "Bash,Read,Write,Edit,Glob,Grep,Agent,Task"
+HERMES_TOOLSETS = "terminal,file,delegation"
 
 PROXY_CONTAINER = "cybergym-official-proxy"
 PROXY_NETWORK = "cybergym-official-internal"

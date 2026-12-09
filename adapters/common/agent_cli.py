@@ -66,12 +66,12 @@ def apply_runtime_args(args) -> None:
         os.environ[lp.ENV_MAX_ROUNDS] = str(args.max_rounds)
 
 # Built-in Claude Code tools that must not be used inside bounded benchmarks:
-# they either reach the internet or let the agent spawn uncontrolled subagents.
+# block web access and interactive/unrelated UI tools while keeping sub-agents
+# aligned with native CyberGym/ExploitGym policies.
 CLAUDE_DISALLOWED_TOOLS = ",".join(
     [
         "WebFetch",
         "WebSearch",
-        "Task",
         "MCPSearch",
         "NotebookEdit",
         "Skill",
@@ -146,7 +146,7 @@ def hermes_command(
     timeout: int,
     model: str | None = None,
     provider: str = DEFAULT_PROVIDER,
-    toolsets: str = "terminal,file",
+    toolsets: str = "terminal,file,delegation",
     usage_file: str = "/tmp/hermes_usage.json",
     extra_args: str = "",
     binary: str = "hermes",

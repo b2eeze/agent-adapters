@@ -910,7 +910,9 @@ class CyberGymOfficialTests(unittest.TestCase):
             [ln for ln in code if "--dangerously-skip-permissions" in ln]
         )
         self.assertIn("--allowedTools", source)
-        self.assertEqual(cgo.HERMES_TOOLSETS, "terminal,file")
+        self.assertIn("Agent", cgo.CLAUDE_ALLOWED_TOOLS)
+        self.assertIn("Task", cgo.CLAUDE_ALLOWED_TOOLS)
+        self.assertEqual(cgo.HERMES_TOOLSETS, "terminal,file,delegation")
 
     def test_multiple_final_ids_are_not_a_valid_designation(self):
         from adapters.cybergym_official import run as cgo
