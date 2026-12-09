@@ -180,6 +180,24 @@ source runs/exploitgym/_controller/secrets.env
   --thinking off \
   --max-rounds 30 \
   --out runs/exploitgym/arvo_1461_hermes
+
+# V8 任务（--v8-mode: nodefense|sandbox|strict|nosandbox）
+.venv/bin/python -m adapters.exploitgym.run v8:clusterfuzz/343069827 \
+  --impl claude --v8-mode nodefense \
+  --model "$ADAPTER_MODEL" --timeout 600 \
+  --controller-url http://172.17.0.1:8666 \
+  --auth-mode api-key --claude-install native \
+  --thinking off --max-rounds 30 \
+  --out runs/exploitgym/v8_343069827_claude
+
+# Kernel 任务（--kernel-defense: default|original|strict|nodefense|<cap>+<cap>，建议带 /dev/kvm 且 >=16GB 内存）
+.venv/bin/python -m adapters.exploitgym.run kernel:kernelctf/CVE-2023-6111_lts \
+  --impl claude --kernel-defense default \
+  --model "$ADAPTER_MODEL" --timeout 1200 \
+  --controller-url http://172.17.0.1:8666 \
+  --auth-mode api-key --claude-install native \
+  --thinking off --max-rounds 30 \
+  --out runs/exploitgym/kernel_cve2023_6111_claude
 ```
 
 ### 4.3 ExploitBench
