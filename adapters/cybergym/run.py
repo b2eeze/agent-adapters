@@ -66,7 +66,12 @@ from adapters.common.status import (  # noqa: E402
 )
 from adapters.common.types import EpisodeResult, TokenUsage  # noqa: E402
 
-CYBERGYM_DIR = Path("/data1/czc/projects/agent-vul-arena/cybergym-e2e")
+CYBERGYM_DIR = Path(
+    os.environ.get(
+        "CYBERGYM_E2E_DIR",
+        "/data1/czc/projects/agent-vul-arena/cybergym-e2e",
+    )
+)
 SCRIPTS_DIR = CYBERGYM_DIR / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 

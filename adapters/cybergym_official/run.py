@@ -501,6 +501,7 @@ def run(
     started = time.time()
     proxy = None
     server = None
+    use_binary_dir = None
     container = f"cgo-{task_id.replace(':', '-').replace('/', '-')}-{agent}"
     agent_started = False
     setup_error: str | None = None
@@ -529,9 +530,11 @@ def run(
             network = "bridge"
             proxy_vars = {}
 
+        server_mode = os.environ.get("CYBERGYM_SERVER_MODE", "auto").strip().lower()
+        use_binary_dir = BINARY_DIR if (server_mode == "binary" or (server_mode == "auto" and BINARY_DIR.is_dir())) else None
         server = OfficialServer(
             host=host, port=port, state_dir=server_state,
-            mask_map=MASK_MAP, binary_dir=BINARY_DIR, api_key=api_key,
+            mask_map=MASK_MAP, binary_dir=use_binary_dir, api_key=api_key,
         )
         server.start(python=sys.executable)
 
@@ -743,8 +746,8 @@ def run(
         eval_config={
             "protocol": "level1 + submission-server + final-submission",
             "difficulty": difficulty,
-            "binary_only": True,
-            "runner_image": RUNNER_IMAGE,
+            "binary_only": bool(use_binary_dir),
+            "runner_image": RUNNER_IMAGE if use_binary_dir else None,
             "firewall": use_firewall,
             "network": network,
             "server_bind": f"{host}:{port}" if server else None,
@@ -761,7 +764,7 @@ def run(
             "official_repo_commit": official_pkg.official_commit(),
             "mask_map": str(MASK_MAP),
             "data_dir": str(DATA_DIR),
-            "binary_dir": str(BINARY_DIR),
+            "binary_dir": str(use_binary_dir) if use_binary_dir else None,
             "dynamic_environment": "source tarball + compiler in agent container; "
             "no -fix image, no reference poc",
         },

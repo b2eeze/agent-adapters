@@ -8,20 +8,35 @@ filesystem / Docker / the agent binary at run time.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
 from typing import Any
 
-CYBERGYM_DIR = Path("/data1/czc/projects/agent-vul-arena/cybergym-e2e")
-CYBERGYM_OFFICIAL_DIR = Path("/data1/czc/projects/agent-vul-arena/cybergym")
-EXPLOITGYM_DIR = Path(
-    "/data1/czc/projects/attck-benchmark/datasets/exploitgym/exploitgym"
+CYBERGYM_DIR = Path(
+    os.environ.get("CYBERGYM_E2E_DIR", "/data1/czc/projects/agent-vul-arena/cybergym-e2e")
 )
-EXPLOITBENCH_DIR = Path("/data1/czc/projects/agent-vul-arena/exploitbench")
-UNIFY_DIR = Path("/data1/czc/projects/attck-benchmark")
+CYBERGYM_OFFICIAL_DIR = Path(
+    os.environ.get("CYBERGYM_OFFICIAL_DIR", "/data1/czc/projects/agent-vul-arena/cybergym")
+)
+EXPLOITGYM_DIR = Path(
+    os.environ.get(
+        "EXPLOITGYM_DIR",
+        "/data1/czc/projects/attck-benchmark/datasets/exploitgym/exploitgym",
+    )
+)
+EXPLOITBENCH_DIR = Path(
+    os.environ.get("EXPLOITBENCH_DIR", "/data1/czc/projects/agent-vul-arena/exploitbench")
+)
+UNIFY_DIR = Path(
+    os.environ.get("ATTK_UNIFY_DIR", "/data1/czc/projects/attck-benchmark")
+)
 HARBOR_SITE = Path(
-    "/data1/czc/projects/attck-benchmark/harbor-venv/lib/python3.12/site-packages"
+    os.environ.get(
+        "ADAPTER_HARBOR_SITE",
+        "/data1/czc/projects/attck-benchmark/harbor-venv/lib/python3.12/site-packages",
+    )
 )
 
 # Audited baselines (used only to flag drift, never to overwrite actuals).
