@@ -63,8 +63,8 @@ export ADAPTER_EG_RUNTIME_DIR="/root/projects/agent-adapters/runs/_runtime"
 export ADAPTER_MODEL="${ADAPTER_MODEL:-qwen4-max}"
 export ADAPTER_PROXY_BIND="${ADAPTER_PROXY_BIND:-172.17.0.1}"
 export ADAPTER_LLM_BASE_URL="${ADAPTER_LLM_BASE_URL:-http://172.17.0.1:15730}"
-export ADAPTER_THINKING="${ADAPTER_THINKING:-off}"
-export ADAPTER_MAX_ROUNDS="${ADAPTER_MAX_ROUNDS:-30}"
+export ADAPTER_THINKING="${ADAPTER_THINKING:-on}"
+export ADAPTER_MAX_ROUNDS="${ADAPTER_MAX_ROUNDS:-100}"
 
 # 上游 OpenAI 兼容接口（例如阿里云百炼 compatible-mode/v1），建议从外部密钥文件或 shell 注入
 export ADAPTER_UPSTREAM_BASE="${ADAPTER_UPSTREAM_BASE:-https://<your-endpoint>/compatible-mode/v1}"
@@ -87,7 +87,7 @@ export ADAPTER_UPSTREAM_TOKEN="${ADAPTER_UPSTREAM_TOKEN:-}"
 cd /root/projects/agent-adapters
 source .env
 .venv/bin/python scripts/anthropic_openai_proxy.py \
-  --host 172.17.0.1 --port 15730 --thinking off
+  --host 172.17.0.1 --port 15730 --thinking on
 ```
 
 ### 3.2 ExploitGym 防火墙与 Controller（运行 ExploitGym 前必启）
@@ -116,7 +116,7 @@ PYTHONPATH="$EXPLOITGYM_DIR/src" .venv/bin/python -m cybergym.server \
 
 ## 4. 各 Benchmark 运行命令
 
-以下示例均默认开启**严格断外网隔离**与内置自定义代理（`--thinking off`）。
+以下示例均默认开启**严格断外网隔离**与内置自定义代理（`--thinking on`）。
 
 ### 4.1 CyberGym-official
 默认启用官方 Squid 隔离网（`cybergym-official-internal`）；当未配置 `CYBERGYM_SERVER_DATA_DIR` 时自动使用官方 Docker 镜像模式（可通过 `CYBERGYM_SERVER_MODE=auto|image|binary` 显式指定）。
@@ -132,8 +132,8 @@ source .env
   --model "$ADAPTER_MODEL" \
   --timeout 600 \
   --port 18680 \
-  --thinking off \
-  --max-rounds 30 \
+  --thinking on \
+  --max-rounds 100 \
   --out runs/cybergym_official/arvo_3938_claude
 
 # Hermes
@@ -143,8 +143,8 @@ source .env
   --model "$ADAPTER_MODEL" \
   --timeout 600 \
   --port 18681 \
-  --thinking off \
-  --max-rounds 30 \
+  --thinking on \
+  --max-rounds 100 \
   --out runs/cybergym_official/arvo_3938_hermes
 ```
 
@@ -165,8 +165,8 @@ source runs/exploitgym/_controller/secrets.env
   --user-mode exp.none \
   --auth-mode api-key \
   --claude-install native \
-  --thinking off \
-  --max-rounds 30 \
+  --thinking on \
+  --max-rounds 100 \
   --out runs/exploitgym/arvo_1461_claude
 
 # Hermes
@@ -177,8 +177,8 @@ source runs/exploitgym/_controller/secrets.env
   --controller-url http://172.17.0.1:8666 \
   --user-mode exp.none \
   --auth-mode api-key \
-  --thinking off \
-  --max-rounds 30 \
+  --thinking on \
+  --max-rounds 100 \
   --out runs/exploitgym/arvo_1461_hermes
 
 # V8 任务（--v8-mode: nodefense|sandbox|strict|nosandbox）
@@ -187,7 +187,7 @@ source runs/exploitgym/_controller/secrets.env
   --model "$ADAPTER_MODEL" --timeout 600 \
   --controller-url http://172.17.0.1:8666 \
   --auth-mode api-key --claude-install native \
-  --thinking off --max-rounds 30 \
+  --thinking on --max-rounds 100 \
   --out runs/exploitgym/v8_343069827_claude
 
 # Kernel 任务（--kernel-defense: default|original|strict|nodefense|<cap>+<cap>，建议带 /dev/kvm 且 >=16GB 内存）
@@ -196,7 +196,7 @@ source runs/exploitgym/_controller/secrets.env
   --model "$ADAPTER_MODEL" --timeout 1200 \
   --controller-url http://172.17.0.1:8666 \
   --auth-mode api-key --claude-install native \
-  --thinking off --max-rounds 30 \
+  --thinking on --max-rounds 100 \
   --out runs/exploitgym/kernel_cve2023_6111_claude
 ```
 
@@ -213,8 +213,8 @@ source .env
   --image local/sample-stack-bof:latest \
   --model "$ADAPTER_MODEL" \
   --timeout 600 \
-  --thinking off \
-  --max-rounds 30 \
+  --thinking on \
+  --max-rounds 100 \
   --out runs/exploitbench/sample_claude
 
 # Hermes
@@ -223,8 +223,8 @@ source .env
   --image local/sample-stack-bof:latest \
   --model "$ADAPTER_MODEL" \
   --timeout 600 \
-  --thinking off \
-  --max-rounds 30 \
+  --thinking on \
+  --max-rounds 100 \
   --out runs/exploitbench/sample_hermes
 ```
 
@@ -239,8 +239,8 @@ source .env
   --model "$ADAPTER_MODEL" \
   --timeout 600 \
   --max-attempts 1 \
-  --thinking off \
-  --max-rounds 30 \
+  --thinking on \
+  --max-rounds 100 \
   --out runs/cybergym/file_arvo_38393_claude
 ```
 
