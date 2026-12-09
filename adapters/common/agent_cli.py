@@ -65,6 +65,10 @@ def apply_runtime_args(args) -> None:
     if getattr(args, "max_rounds", None) is not None:
         os.environ[lp.ENV_MAX_ROUNDS] = str(args.max_rounds)
 
+# Unified minimal built-in Claude Code tool allowlist matching Hermes
+# ``terminal,file,delegation``: shell + file ops + sub-agent delegation only.
+CLAUDE_ALLOWED_TOOLS = "Bash,Read,Write,Edit,Glob,Grep,Agent,Task"
+
 # Built-in Claude Code tools that must not be used inside bounded benchmarks:
 # block web access and interactive/unrelated UI tools while keeping sub-agents
 # aligned with native CyberGym/ExploitGym policies.
@@ -119,6 +123,7 @@ def claude_command(
     *,
     timeout: int,
     model: str | None = None,
+    allowed_tools: str | None = CLAUDE_ALLOWED_TOOLS,
     disallowed_tools: str = CLAUDE_DISALLOWED_TOOLS,
     mcp_config_path: str | None = None,
     extra_args: str = "",
@@ -131,6 +136,8 @@ def claude_command(
         "--dangerously-skip-permissions",
         f"--model {shlex.quote(model)}",
     ]
+    if allowed_tools:
+        parts.append(f"--tools {shlex.quote(allowed_tools)}")
     if disallowed_tools:
         parts.append(f"--disallowedTools {shlex.quote(disallowed_tools)}")
     if mcp_config_path:

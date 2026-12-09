@@ -389,6 +389,7 @@ def run_agent(
             f"cd /work && cat /tmp/prompt.txt | timeout {int(timeout)} claude -p "
             "--output-format stream-json --verbose "
             f"--model {shlex.quote(model)} "
+            f"--tools {shlex.quote(CLAUDE_ALLOWED_TOOLS)} "
             f"--allowedTools {shlex.quote(CLAUDE_ALLOWED_TOOLS)} "
             "> /work/agent.log 2>&1"
         )
