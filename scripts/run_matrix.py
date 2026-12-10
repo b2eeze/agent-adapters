@@ -204,12 +204,7 @@ def _ensure_task_assets(bench: str, task: str, args: argparse.Namespace) -> None
         try:
             sys.path.insert(0, str(WORKSPACE))
             from adapters.exploitgym.run import _resolve_task_image
-            img = _resolve_task_image(
-                task,
-                user_mode=args.user_mode,
-                v8_mode=args.v8_mode,
-                kernel_defense=args.kernel_defense,
-            )
+            img = _resolve_task_image(task, args.user_mode, v8_mode=args.v8_mode)
             if img and not _docker_has_image(img):
                 ok = _pull_with_mirror(img)
                 print(f"[matrix] ensure image {img}: {'ok' if ok else 'FAILED'}", flush=True)
