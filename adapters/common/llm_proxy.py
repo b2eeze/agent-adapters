@@ -363,13 +363,21 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _error(self, code: int, message: str, *, anthropic: bool) -> None:
+        err_type = {
+            401: "authentication_error",
+            403: "permission_error",
+            404: "not_found_error",
+            429: "rate_limit_error",
+            503: "overloaded_error",
+            529: "overloaded_error",
+        }.get(code, "api_error" if code >= 500 else "invalid_request_error")
         if anthropic:
             self._send_json(code, {"type": "error",
-                                   "error": {"type": "invalid_request_error",
+                                   "error": {"type": err_type,
                                              "message": message}})
         else:
             self._send_json(code, {"error": {"message": message,
-                                             "type": "invalid_request_error"}})
+                                             "type": err_type}})
 
     def _retry_count(self) -> int:
         raw = self.headers.get("x-stainless-retry-count")
@@ -455,6 +463,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
         thinking_sent = apply_thinking(oai, self.accounting)
         if self.accounting.reasoning_effort:
             oai["reasoning_effort"] = self.accounting.reasoning_effort
+        if oai.get("stream"):
+            oai.setdefault("stream_options", {"include_usage": True})
         api_req = urllib.request.Request(
             self.upstream_base + "/chat/completions",
             data=json.dumps(oai).encode(), method="POST",
@@ -521,6 +531,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         tool_blocks: dict[int, dict] = {}
         next_idx = 0
         stop_reason = "end_turn"
+        in_tokens = 0
         out_tokens = 0
         reasoning_seen = False
         try:
@@ -535,10 +546,14 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     j = json.loads(payload)
                 except json.JSONDecodeError:
                     continue
+                u = j.get("usage")
+                if isinstance(u, dict):
+                    if u.get("prompt_tokens") is not None:
+                        in_tokens = int(u["prompt_tokens"])
+                    if u.get("completion_tokens") is not None:
+                        out_tokens = int(u["completion_tokens"])
                 choices = j.get("choices") or []
                 if not choices:
-                    if j.get("usage"):
-                        out_tokens = j["usage"].get("completion_tokens", out_tokens)
                     continue
                 choice = choices[0]
                 delta = choice.get("delta", {})
@@ -596,7 +611,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self.wfile.write(_sse("message_stop", {"type": "message_stop"}))
         self.wfile.flush()
         self.accounting.observe(session, reasoning_seen=reasoning_seen,
+                                usage_in=in_tokens or None,
                                 usage_out=out_tokens or None)
+        entry.update(usage_in=in_tokens or None, usage_out=out_tokens or None)
         return reasoning_seen
 
     def _handle_openai(self) -> None:
