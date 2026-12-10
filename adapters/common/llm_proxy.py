@@ -1066,19 +1066,23 @@ def proxy_usage(stats: dict) -> dict:
 
 
 def apply_proxy_usage(result: Any, stats: dict) -> None:
-    """Fill ``result.tokens`` from proxy stats only when otherwise unavailable."""
+    """Fill ``result.tokens`` from proxy stats when unavailable or missing input_tokens."""
     from .metrics import TokenUsage  # local import: avoids cycle at module load
 
     if not stats:
         return
-    if getattr(result.tokens, "source", "unavailable") != "unavailable":
-        return
     usage = proxy_usage(stats)
     if not usage["available"]:
         return
+    cur_src = getattr(result.tokens, "source", "unavailable")
+    cur_in = int(getattr(result.tokens, "input", 0) or 0)
+    if cur_src != "unavailable" and not (cur_in == 0 and usage["input"] > 0):
+        return
+    out_tok = usage["output"] or int(getattr(result.tokens, "output", 0) or 0)
+    src = "proxy-stats" if cur_src == "unavailable" else f"{cur_src}+proxy-stats"
     result.tokens = TokenUsage.from_counts(
-        input_tokens=usage["input"], output_tokens=usage["output"],
-        source="proxy-stats",
+        input_tokens=usage["input"], output_tokens=out_tok,
+        source=src,
     )
 
 

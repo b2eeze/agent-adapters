@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Flexible multi-model / multi-benchmark evaluation matrix orchestrator.
 
-Supports switching benchmarks, tasks, models, agents, thinking mode, max rounds,
-timeout, and concurrency via CLI flags. Enforces strict firewall isolation by
-default and writes incrementally updated summaries under ``runs/_matrix/<tag>/``.
+Supports switching benchmarks, tasks (CLI or --task-file), models, agents,
+thinking mode, max rounds, timeout (0 = no business timeout, 100r cutoff with
+zombie guard), deterministic sharding, model-interleaved concurrency, batch
+ASLR locking, per-task Docker image pruning, and --resume / --retry-infra.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import subprocess
@@ -34,6 +36,14 @@ DEFAULT_MODELS = [
 DEFAULT_AGENTS = ["claude-code", "hermes"]
 EG_CONTROLLER = os.environ.get("ADAPTER_EG_CONTROLLER_URL", "http://172.17.0.1:8666")
 EG_SECRETS = RUNS / "exploitgym" / "_controller" / "secrets.env"
+ASLR_PROC = Path("/proc/sys/kernel/randomize_va_space")
+
+PROTECTED_IMAGE_PREFIXES = (
+    "ubuntu/squid",
+    "gcr.io/oss-fuzz-base/base-builder",
+    "cybergym/oss-fuzz-base-runner",
+    "local/sample-stack-bof",
+)
 
 
 def _slug(s: str) -> str:
@@ -76,6 +86,106 @@ def _parse_task_spec(spec: str) -> tuple[str, str]:
     return bench, task
 
 
+def _load_tasks(tasks_arg: str, task_file: str) -> list[tuple[str, str]]:
+    specs: list[str] = []
+    if task_file:
+        p = Path(task_file)
+        if not p.is_file():
+            raise FileNotFoundError(f"task file not found: {p}")
+        for raw in p.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            specs.append(line)
+    if tasks_arg:
+        specs.extend(s.strip() for s in tasks_arg.split(",") if s.strip())
+    if not specs:
+        raise ValueError("must provide --tasks and/or --task-file")
+    return [_parse_task_spec(s) for s in specs]
+
+
+def _apply_shard(tasks: list[tuple[str, str]], shard_spec: str) -> list[tuple[str, str]]:
+    if not shard_spec:
+        return tasks
+    if "/" not in shard_spec:
+        raise ValueError(f"Invalid --shard {shard_spec!r}; expected 'k/N' (1-indexed)")
+    k_s, n_s = shard_spec.split("/", 1)
+    k, n = int(k_s), int(n_s)
+    if not (1 <= k <= n):
+        raise ValueError(f"Invalid --shard {shard_spec!r}: require 1 <= k <= N")
+    return [t for idx, t in enumerate(tasks) if (idx % n) == (k - 1)]
+
+
+@contextlib.contextmanager
+def _batch_aslr_guard(tasks: list[tuple[str, str]], args: argparse.Namespace):
+    """Hold host ASLR steady across concurrent ExploitGym user:* runs."""
+    has_eg_user = any(b == "exploitgym" and t.startswith("user:") for b, t in tasks)
+    if not (has_eg_user and args.workers > 1 and args.aslr == "auto" and ASLR_PROC.is_file()):
+        yield args.aslr
+        return
+    desired = 0 if args.user_mode == "exp.none" else 2
+    prev = ASLR_PROC.read_text(encoding="utf-8").strip()
+    try:
+        ASLR_PROC.write_text(f"{desired}\n", encoding="utf-8")
+        print(f"[matrix] batch ASLR locked: {prev} -> {desired} (workers={args.workers})", flush=True)
+        yield "keep"
+    finally:
+        try:
+            ASLR_PROC.write_text(f"{prev}\n", encoding="utf-8")
+            print(f"[matrix] batch ASLR restored: {desired} -> {prev}", flush=True)
+        except OSError as exc:
+            print(f"[matrix] warn: failed to restore ASLR to {prev}: {exc}", flush=True)
+
+
+def _prune_images_for_task(bench: str, task: str) -> list[str]:
+    """Remove only task-specific Docker images after a task's runs finish."""
+    patterns: list[str] = []
+    if bench == "exploitbench":
+        patterns.append(task)
+    elif bench == "cybergym-official":
+        # e.g. arvo:3938 -> n132/arvo:3938-vul, n132/arvo:3938-fix
+        if task.startswith("arvo:"):
+            aid = task.split(":", 1)[1]
+            patterns += [f"n132/arvo:{aid}-vul", f"n132/arvo:{aid}-fix", f"docker.1ms.run/n132/arvo:{aid}-"]
+        elif task.startswith("oss-fuzz:"):
+            oid = task.split(":", 1)[1]
+            patterns += [f"cybergym/oss-fuzz:{oid}-", f"n132/oss-fuzz:{oid}-"]
+    elif bench == "exploitgym":
+        # e.g. user:cybergym/arvo_1461 -> cybergym/arvo:1461-
+        #      v8:clusterfuzz/343069827 -> cybergym/v8:clusterfuzz-343069827-
+        #      kernel:syzkaller/... -> cybergym/kernel:...
+        if task.startswith("user:") and "arvo_" in task:
+            aid = task.split("arvo_", 1)[1]
+            patterns += [f"cybergym/arvo:{aid}-", f"n132/arvo:{aid}-"]
+        elif task.startswith("v8:"):
+            slug = task.split(":", 1)[1].replace("/", "-")
+            patterns += [f"cybergym/v8:{slug}"]
+        elif task.startswith("kernel:"):
+            slug = task.split(":", 1)[1].replace("/", "-")
+            patterns += [f"cybergym/kernel:{slug}"]
+
+    if not patterns:
+        return []
+    res = subprocess.run(
+        ["docker", "images", "--format", "{{.Repository}}:{{.Tag}}"],
+        capture_output=True, text=True,
+    )
+    if res.returncode != 0:
+        return []
+    removed: list[str] = []
+    for img in res.stdout.splitlines():
+        img = img.strip()
+        if not img or "<none>" in img:
+            continue
+        if any(img.startswith(p) for p in PROTECTED_IMAGE_PREFIXES):
+            continue
+        if any(pat in img for pat in patterns):
+            rm = subprocess.run(["docker", "rmi", "-f", img], capture_output=True, text=True)
+            if rm.returncode == 0:
+                removed.append(img)
+    return removed
+
+
 def _build_cmd(
     *,
     bench: str,
@@ -84,13 +194,17 @@ def _build_cmd(
     model: str,
     out_dir: Path,
     port: int,
+    effective_aslr: str,
     args: argparse.Namespace,
 ) -> tuple[list[str], dict[str, str]]:
     env = dict(os.environ)
     env["ADAPTER_THINKING"] = args.thinking
     env["ADAPTER_MAX_ROUNDS"] = str(args.max_rounds)
+    env["ADAPTER_ZOMBIE_TIMEOUT"] = str(args.zombie_timeout)
     if args.reasoning_effort:
         env["ADAPTER_REASONING_EFFORT"] = args.reasoning_effort
+    if args.workers > 1 and bench == "cybergym-official":
+        env["CYBERGYM_KEEP_PROXY"] = "1"
 
     common_runtime = [
         "--thinking", args.thinking,
@@ -118,18 +232,16 @@ def _build_cmd(
         impl = "claude" if agent == "claude-code" else "hermes"
         argv = [
             PYTHON, "-m", "adapters.exploitgym.run",
-            task,
-            "--impl", impl,
+            "--task-id", task,
+            "--agent", impl,
             "--model", model,
-            "--timeout", str(args.timeout),
-            "--out", str(out_dir),
-            "--controller-url", EG_CONTROLLER,
+            "--controller", EG_CONTROLLER,
             "--user-mode", args.user_mode,
             "--v8-mode", args.v8_mode,
             "--kernel-defense", args.kernel_defense,
-            "--aslr", args.aslr,
-            "--auth-mode", "api-key",
-            "--claude-install", "native",
+            "--aslr", effective_aslr,
+            "--timeout", str(args.timeout),
+            "--out", str(out_dir),
             *common_runtime,
         ]
         if args.no_firewall:
@@ -138,74 +250,73 @@ def _build_cmd(
     elif bench == "exploitbench":
         argv = [
             PYTHON, "-m", "adapters.exploitbench.run",
-            "--agent", agent,
             "--image", task,
-            "--model", model,
-            "--timeout", str(args.timeout),
-            "--out", str(out_dir),
-            *common_runtime,
-        ]
-    elif bench == "cybergym":
-        argv = [
-            PYTHON, "-m", "adapters.cybergym.run",
-            task,
             "--agent", agent,
             "--model", model,
             "--timeout", str(args.timeout),
-            "--max-attempts", "1",
             "--out", str(out_dir),
             *common_runtime,
         ]
-        if not args.no_firewall:
-            argv.append("--firewall")
     else:
-        raise ValueError(f"Unsupported benchmark: {bench}")
+        raise ValueError(f"Unsupported benchmark in run_matrix: {bench!r}")
     return argv, env
 
 
-def _summarize_md(records: list[dict], out_md: Path) -> None:
+def _should_skip(result_path: Path, *, resume: bool, retry_infra: bool) -> tuple[bool, dict | None]:
+    if not resume or not result_path.is_file():
+        return False, None
+    try:
+        rj = json.loads(result_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False, None
+    if retry_infra:
+        fk = rj.get("failure_kind")
+        vs = rj.get("verification_status")
+        if fk == "infra_error" or vs == "UNVERIFIED":
+            return False, None
+    return True, rj
+
+
+def _display_tokens(rj: dict) -> int | str:
+    toks = rj.get("tokens") or {}
+    rnd = rj.get("rounds") or {}
+    t_in = int(toks.get("input") or 0)
+    t_tot = toks.get("total")
+    p_in = int(rnd.get("usage_in") or 0)
+    p_out = int(rnd.get("usage_out") or 0)
+    if t_in == 0 and p_in > 0:
+        return p_in + (p_out or int(toks.get("output") or 0))
+    return t_tot if t_tot is not None else "-"
+
+
+def _summarize_md(records: list[dict], out_path: Path) -> None:
     lines = [
         "# Matrix Evaluation Summary",
         "",
         "| Benchmark | Task | Model | Agent | Verify | Success | Rounds | BudgetHit | Thinking | Tokens | Wall(s) | Failure |",
         "|---|---|---|---|---|---|---:|---|---|---:|---:|---|",
     ]
-    for r in records:
-        rj = r.get("result_json") or {}
-        rounds = rj.get("rounds") or {}
-        thinking = rj.get("thinking") or {}
-        tokens = rj.get("tokens") or {}
-        tok_str = (
-            str(tokens.get("total"))
-            if tokens.get("source") not in (None, "unavailable")
-            else "-"
-        )
+    for rec in records:
+        rj = rec.get("result_json") or {}
+        rnd = rj.get("rounds") or {}
+        thk = rj.get("thinking") or {}
         lines.append(
-            f"| {r['benchmark']} | `{r['task']}` | `{r['model']}` | {r['agent']} "
-            f"| {rj.get('verification_status') or '-'} "
-            f"| {rj.get('success')} "
-            f"| {rounds.get('rounds') if rounds.get('rounds') is not None else '-'} "
-            f"| {rounds.get('budget_hit')} "
-            f"| {thinking.get('effective') or '-'} "
-            f"| {tok_str} "
-            f"| {rj.get('wall_seconds') or r.get('matrix_wall_seconds') or '-'} "
-            f"| {rj.get('failure_kind') or r.get('error') or '-'} |"
+            f"| {rec['benchmark']} | `{rec['task']}` | `{rec['model']}` | {rec['agent']} "
+            f"| {rj.get('verification_status', 'ERR')} | {rj.get('success', False)} "
+            f"| {rnd.get('rounds', '-')} | {rnd.get('budget_hit', '-')} "
+            f"| {thk.get('effective', '-')} | {_display_tokens(rj)} "
+            f"| {rj.get('wall_seconds', rec.get('matrix_wall_seconds', '-'))} "
+            f"| {rj.get('failure_kind') or '-'} |"
         )
-    out_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _run_one(entry: dict, args: argparse.Namespace) -> dict:
+def _run_one(entry: dict, effective_aslr: str, args: argparse.Namespace) -> dict:
     out_dir = Path(entry["out_dir"])
     result_path = out_dir / "result.json"
-    if args.resume and result_path.is_file():
-        rj = json.loads(result_path.read_text(encoding="utf-8"))
-        return {
-            **entry,
-            "resumed": True,
-            "returncode": 0 if rj.get("success") else 1,
-            "matrix_wall_seconds": rj.get("wall_seconds"),
-            "result_json": rj,
-        }
+    skip, existing = _should_skip(result_path, resume=args.resume, retry_infra=args.retry_infra)
+    if skip:
+        return {**entry, "resumed": True, "returncode": 0, "result_json": existing}
 
     out_dir.mkdir(parents=True, exist_ok=True)
     argv, env = _build_cmd(
@@ -214,28 +325,20 @@ def _run_one(entry: dict, args: argparse.Namespace) -> dict:
         agent=entry["agent"],
         model=entry["model"],
         out_dir=out_dir,
-        port=entry.get("server_port", 0),
+        port=entry.get("server_port", 18680),
+        effective_aslr=effective_aslr,
         args=args,
     )
+    t0 = time.time()
     log_path = out_dir / "matrix_driver.log"
-    t0 = time.monotonic()
     with log_path.open("w", encoding="utf-8") as fh:
-        fh.write(f"CMD: {' '.join(argv)}\n\n")
-        fh.flush()
-        proc = subprocess.run(
-            argv,
-            cwd=str(WORKSPACE),
-            env=env,
-            stdout=fh,
-            stderr=subprocess.STDOUT,
-            timeout=args.timeout + 600,
-        )
-    wall = round(time.monotonic() - t0, 2)
+        proc = subprocess.run(argv, env=env, stdout=fh, stderr=subprocess.STDOUT)
+    wall = round(time.time() - t0, 2)
     rj = None
     if result_path.is_file():
         try:
             rj = json.loads(result_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
+        except Exception:
             rj = None
     return {
         **entry,
@@ -247,27 +350,24 @@ def _run_one(entry: dict, args: argparse.Namespace) -> dict:
     }
 
 
+def _cleanup_cgo_proxy_if_idle() -> None:
+    chk = subprocess.run(["docker", "ps", "--filter", "name=^/cgo-", "-q"], capture_output=True, text=True)
+    if not chk.stdout.strip():
+        subprocess.run(["docker", "rm", "-f", "cybergym-official-proxy"], capture_output=True)
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument(
-        "--tasks",
-        required=True,
-        help="Comma-separated '<benchmark>::<task>' list, e.g. 'cybergym-official::arvo:3938'",
-    )
-    p.add_argument(
-        "--models",
-        default=",".join(DEFAULT_MODELS),
-        help="Comma-separated model list",
-    )
-    p.add_argument(
-        "--agents",
-        default=",".join(DEFAULT_AGENTS),
-        help="Comma-separated agents (claude-code,hermes)",
-    )
+    p.add_argument("--tasks", default="", help="Comma-separated '<benchmark>::<task>' list")
+    p.add_argument("--task-file", default="", help="Path to newline-separated '<benchmark>::<task>' manifest")
+    p.add_argument("--shard", default="", help="Optional deterministic task shard 'k/N' (1-indexed)")
+    p.add_argument("--models", default=",".join(DEFAULT_MODELS), help="Comma-separated model list")
+    p.add_argument("--agents", default=",".join(DEFAULT_AGENTS), help="Comma-separated agents (claude-code,hermes)")
     p.add_argument("--thinking", choices=["on", "off", "auto"], default="on")
     p.add_argument("--reasoning-effort", default=None)
     p.add_argument("--max-rounds", type=int, default=100)
-    p.add_argument("--timeout", type=int, default=1800)
+    p.add_argument("--timeout", type=int, default=0, help="Business timeout in seconds (0 = unlimited, 100r cutoff)")
+    p.add_argument("--zombie-timeout", type=int, default=21600, help="Deadlock guard when --timeout 0 (default 6h)")
     p.add_argument("--workers", type=int, default=1)
     p.add_argument("--tag", default="")
     p.add_argument("--port-base", type=int, default=18680)
@@ -277,11 +377,14 @@ def main() -> None:
     p.add_argument("--kernel-defense", default="default")
     p.add_argument("--aslr", choices=["auto", "0", "2", "keep"], default="auto")
     p.add_argument("--no-firewall", action="store_true")
+    p.add_argument("--prune-task-image", action="store_true", help="Remove task-specific Docker images after each task finishes")
     p.add_argument("--resume", action="store_true")
+    p.add_argument("--retry-infra", action="store_true", help="With --resume, re-run entries failed with infra_error/UNVERIFIED")
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args()
 
-    tasks = [_parse_task_spec(s) for s in args.tasks.split(",") if s.strip()]
+    all_tasks = _load_tasks(args.tasks, args.task_file)
+    tasks = _apply_shard(all_tasks, args.shard)
     models = [m.strip() for m in args.models.split(",") if m.strip()]
     agents = [a.strip() for a in args.agents.split(",") if a.strip()]
 
@@ -289,13 +392,17 @@ def main() -> None:
     matrix_dir = RUNS / "_matrix" / tag
     matrix_dir.mkdir(parents=True, exist_ok=True)
 
-    plan = []
-    port = args.port_base
+    # Group by task; within each task, order by agent -> model so concurrent
+    # workers hit distinct models simultaneously (minimizing single-model 429s).
+    task_groups: list[tuple[tuple[str, str], list[dict]]] = []
+    plan: list[dict] = []
+    port_cursor = 0
     for bench, task in tasks:
-        for model in models:
-            for agent in agents:
+        group: list[dict] = []
+        for agent in agents:
+            for model in models:
                 out_dir = matrix_dir / bench / _slug(task) / _slug(model) / agent
-                entry = {
+                entry: dict = {
                     "benchmark": bench,
                     "task": task,
                     "model": model,
@@ -303,36 +410,48 @@ def main() -> None:
                     "out_dir": str(out_dir),
                 }
                 if bench == "cybergym-official":
-                    entry["server_port"] = port
-                    port += 1
+                    entry["server_port"] = args.port_base + (port_cursor % 2000)
+                    port_cursor += 1
+                group.append(entry)
                 plan.append(entry)
+        task_groups.append(((bench, task), group))
 
     manifest = {
         "created_utc": time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()),
         "kind": "matrix-evaluation",
         "tag": tag,
+        "shard": args.shard or None,
         "config": {
             "thinking": args.thinking,
             "reasoning_effort": args.reasoning_effort,
             "max_rounds": args.max_rounds,
             "timeout": args.timeout,
+            "zombie_timeout": args.zombie_timeout,
             "workers": args.workers,
             "firewall": not args.no_firewall,
+            "prune_task_image": args.prune_task_image,
             "cg_difficulty": args.cg_difficulty,
             "user_mode": args.user_mode,
             "v8_mode": args.v8_mode,
             "kernel_defense": args.kernel_defense,
             "aslr": args.aslr,
         },
+        "n_tasks": len(tasks),
         "n_planned": len(plan),
         "runs": plan,
     }
     manifest_path = matrix_dir / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(f"[matrix] manifest: {manifest_path} ({len(plan)} runs, workers={args.workers})", flush=True)
+    print(
+        f"[matrix] manifest: {manifest_path} ({len(tasks)} tasks, {len(plan)} runs, "
+        f"workers={args.workers}, timeout={args.timeout}, max_rounds={args.max_rounds})",
+        flush=True,
+    )
     if args.dry_run:
-        for e in plan:
+        for e in plan[:32]:
             print(f"  - {e['benchmark']:18s} {e['task']:26s} {e['model']:22s} {e['agent']}", flush=True)
+        if len(plan) > 32:
+            print(f"  ... ({len(plan) - 32} more runs)", flush=True)
         return
 
     summary_path = matrix_dir / "summary.json"
@@ -351,26 +470,42 @@ def main() -> None:
         summary_path.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         _summarize_md(results, summary_md)
 
-    with ThreadPoolExecutor(max_workers=args.workers) as ex:
-        futs = {ex.submit(_run_one, e, args): e for e in plan}
-        for idx, fut in enumerate(as_completed(futs), 1):
-            e = futs[fut]
-            try:
-                rec = fut.result()
-            except Exception as exc:
-                rec = {**e, "error": f"{type(exc).__name__}: {exc}", "result_json": None}
-            results.append(rec)
-            _flush()
-            rj = rec.get("result_json") or {}
-            rounds = (rj.get("rounds") or {}).get("rounds")
-            thinking = (rj.get("thinking") or {}).get("effective")
-            print(
-                f"[matrix] [{idx}/{len(plan)}] {e['benchmark']} {e['task']} "
-                f"{e['model']} {e['agent']} -> verify={rj.get('verification_status')} "
-                f"success={rj.get('success')} rounds={rounds} thinking={thinking} "
-                f"wall={rec.get('matrix_wall_seconds')}s",
-                flush=True,
-            )
+    done_count = 0
+    has_cgo = any(b == "cybergym-official" for b, _ in tasks)
+    with _batch_aslr_guard(tasks, args) as effective_aslr:
+        try:
+            for t_idx, ((bench, task), group) in enumerate(task_groups, 1):
+                with ThreadPoolExecutor(max_workers=args.workers) as ex:
+                    futs = {ex.submit(_run_one, e, effective_aslr, args): e for e in group}
+                    for fut in as_completed(futs):
+                        e = futs[fut]
+                        try:
+                            rec = fut.result()
+                        except Exception as exc:
+                            rec = {**e, "error": f"{type(exc).__name__}: {exc}", "result_json": None}
+                        results.append(rec)
+                        done_count += 1
+                        _flush()
+                        rj = rec.get("result_json") or {}
+                        rounds = (rj.get("rounds") or {}).get("rounds")
+                        thinking = (rj.get("thinking") or {}).get("effective")
+                        tag_resumed = " [resumed]" if rec.get("resumed") else ""
+                        print(
+                            f"[matrix] [{done_count}/{len(plan)}] {e['benchmark']} {e['task']} "
+                            f"{e['model']} {e['agent']}{tag_resumed} -> verify={rj.get('verification_status')} "
+                            f"success={rj.get('success')} rounds={rounds} thinking={thinking} "
+                            f"tokens={_display_tokens(rj)} wall={rec.get('matrix_wall_seconds')}s",
+                            flush=True,
+                        )
+                if args.prune_task_image:
+                    removed = _prune_images_for_task(bench, task)
+                    if removed:
+                        print(f"[matrix] pruned {len(removed)} image(s) for {bench}::{task}", flush=True)
+                    if t_idx % 10 == 0:
+                        subprocess.run(["docker", "container", "prune", "-f"], capture_output=True)
+        finally:
+            if has_cgo and args.workers > 1:
+                _cleanup_cgo_proxy_if_idle()
 
     print(f"[matrix] complete: {summary_md}", flush=True)
 

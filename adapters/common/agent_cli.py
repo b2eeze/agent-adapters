@@ -118,6 +118,13 @@ def proxy_env(
     return env
 
 
+def resolve_effective_timeout(timeout: int) -> int:
+    """Return *timeout* when positive, else zombie guard (ADAPTER_ZOMBIE_TIMEOUT, default 6h)."""
+    if int(timeout) > 0:
+        return int(timeout)
+    return int(os.environ.get("ADAPTER_ZOMBIE_TIMEOUT", "21600"))
+
+
 def claude_command(
     prompt_path: str,
     *,
@@ -130,8 +137,9 @@ def claude_command(
 ) -> str:
     """Shell command running Claude Code in non-interactive stream-json mode."""
     model = model or DEFAULT_MODEL
+    eff_t = resolve_effective_timeout(timeout)
     parts = [
-        f"cat {shlex.quote(prompt_path)} | timeout {int(timeout)} claude -p",
+        f"cat {shlex.quote(prompt_path)} | timeout {eff_t} claude -p",
         "--output-format stream-json --verbose",
         "--dangerously-skip-permissions",
         f"--model {shlex.quote(model)}",
@@ -160,8 +168,9 @@ def hermes_command(
 ) -> str:
     """Shell command running Hermes one-shot mode (``-z``)."""
     model = model or DEFAULT_MODEL
+    eff_t = resolve_effective_timeout(timeout)
     parts = [
-        f"timeout {int(timeout)} {shlex.quote(binary)} -z \"$(cat {shlex.quote(prompt_path)})\"",
+        f"timeout {eff_t} {shlex.quote(binary)} -z \"$(cat {shlex.quote(prompt_path)})\"",
         f"--provider {shlex.quote(provider)}",
         f"--model {shlex.quote(model)}",
         f"--toolsets {shlex.quote(toolsets)}",

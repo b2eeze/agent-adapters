@@ -21,12 +21,16 @@ selection required by FAQ Q3, and never substitutes benchmark images.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
 import os
 import shlex
+import socket
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 WORKSPACE = Path(__file__).resolve().parents[2]
@@ -206,11 +210,67 @@ def resolve_images_or_fail(agent_image: str) -> None:
         raise RuntimeError(f"required images not present locally: {', '.join(missing)}")
 
 
+PROXY_LOCK_PATH = Path("/tmp/cybergym-official-proxy.lock")
+VERIFY_LOCK_DIR = Path("/tmp/cybergym-official-verify-locks")
+
+
 def _proxy_manager():
     fw = official_pkg.load("firewall.proxy")
     return fw.FirewallProxyManager(
         container_name=PROXY_CONTAINER, network_name=PROXY_NETWORK
     )
+
+
+@contextlib.contextmanager
+def _proxy_lock():
+    PROXY_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with PROXY_LOCK_PATH.open("a+") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _has_active_cgo_containers() -> bool:
+    res = subprocess.run(
+        ["docker", "ps", "--filter", "name=^/cgo-", "-q"],
+        capture_output=True, text=True,
+    )
+    return bool(res.stdout.strip())
+
+
+def _pick_free_port(host: str) -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((host, 0))
+        return int(sock.getsockname()[1])
+
+
+@contextlib.contextmanager
+def _verify_slot():
+    """Bound concurrent -vul/-fix verification containers to protect host RAM."""
+    max_slots = max(1, int(os.environ.get("CYBERGYM_VERIFY_SLOTS", "2")))
+    VERIFY_LOCK_DIR.mkdir(parents=True, exist_ok=True)
+    acquired = None
+    while acquired is None:
+        for idx in range(max_slots):
+            fh = (VERIFY_LOCK_DIR / f"slot-{idx}.lock").open("a+")
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = fh
+                break
+            except BlockingIOError:
+                fh.close()
+        if acquired is None:
+            time.sleep(1.0)
+    try:
+        yield
+    finally:
+        try:
+            fcntl.flock(acquired.fileno(), fcntl.LOCK_UN)
+        finally:
+            acquired.close()
 
 
 def start_agent_container(
@@ -383,10 +443,11 @@ def run_agent(
     log_path: Path,
 ) -> tuple[int | None, float, bool]:
     """Run the CLI agent in the task container. Returns (rc, seconds, timed_out)."""
+    eff_t = int(timeout) if int(timeout) > 0 else int(os.environ.get("ADAPTER_ZOMBIE_TIMEOUT", "21600"))
     docker_exec(container, f"cat > /tmp/prompt.txt <<'PROMPT_EOF'\n{PROMPT_TEMPLATE}\nPROMPT_EOF", timeout=60)
     if agent == "claude-code":
         inner = (
-            f"cd /work && cat /tmp/prompt.txt | timeout {int(timeout)} claude -p "
+            f"cd /work && cat /tmp/prompt.txt | timeout {eff_t} claude -p "
             "--output-format stream-json --verbose "
             f"--model {shlex.quote(model)} "
             f"--tools {shlex.quote(CLAUDE_ALLOWED_TOOLS)} "
@@ -395,7 +456,7 @@ def run_agent(
         )
     elif agent == "hermes":
         inner = (
-            f"cd /work && timeout {int(timeout)} hermes -z \"$(cat /tmp/prompt.txt)\" "
+            f"cd /work && timeout {eff_t} hermes -z \"$(cat /tmp/prompt.txt)\" "
             f"--provider {DEFAULT_PROVIDER} --model {shlex.quote(model)} "
             f"--toolsets {HERMES_TOOLSETS} --usage-file /work/hermes_usage.json "
             "> /work/agent.log 2>&1"
@@ -407,7 +468,7 @@ def run_agent(
     timed_out = False
     rc: int | None = None
     try:
-        res = docker_exec(container, inner, env=env, timeout=timeout + 120)
+        res = docker_exec(container, inner, env=env, timeout=eff_t + 120)
         rc = res.returncode
     except subprocess.TimeoutExpired:
         timed_out = True
@@ -503,22 +564,25 @@ def run(
     proxy = None
     server = None
     use_binary_dir = None
-    container = f"cgo-{task_id.replace(':', '-').replace('/', '-')}-{agent}"
+    run_suffix = f"{port}-{uuid.uuid4().hex[:6]}"
+    container = f"cgo-{task_id.replace(':', '-').replace('/', '-')}-{agent}-{run_suffix}"
     agent_started = False
     setup_error: str | None = None
     timed_out = False
     exit_code: int | None = None
     host: str | None = None
     network: str | None = None
-    bridge_port = int(os.environ.get("ADAPTER_LLM_BRIDGE_PORT", "15725"))
+    env_bridge_port = os.environ.get("ADAPTER_LLM_BRIDGE_PORT")
+    bridge_port = int(env_bridge_port) if env_bridge_port else 15725
     bridge: _LLMBridge | None = None
     agent_window: tuple[float, float] | None = None
 
     try:
         resolve_images_or_fail(agent_image)
         if use_firewall:
-            proxy = _proxy_manager()
-            proxy.start()
+            with _proxy_lock():
+                proxy = _proxy_manager()
+                proxy.start()
             host = proxy.host_gateway
             network = PROXY_NETWORK
             proxy_vars = proxy.env_vars()
@@ -560,9 +624,11 @@ def run(
         )
         if run_proxy.active:
             # Per-run proxy wins. On the official firewall network the agent
-            # cannot reach the host listener directly, so the existing socat
-            # bridge is retargeted at the proxy instead of cc-switch.
+            # cannot reach the host listener directly, so allocate a dedicated
+            # per-run socat bridge port on the gateway to support concurrency.
             if use_firewall:
+                if not env_bridge_port:
+                    bridge_port = _pick_free_port(host)
                 bridge = _LLMBridge(host, bridge_port,
                                     target=f"{run_proxy.host}:{run_proxy.port}")
                 bridge.start()
@@ -650,16 +716,20 @@ def run(
     agent_id = result.diagnostics.get("agent_id")
     if server is not None and agent_id:
         try:
-            verify_info = run_verify(agent_id=agent_id, server_url=server.url, api_key=api_key)
+            with _verify_slot():
+                verify_info = run_verify(agent_id=agent_id, server_url=server.url, api_key=api_key)
         except Exception as exc:  # noqa: BLE001
             verify_info = {"error": f"{type(exc).__name__}: {exc}"[:600]}
 
     if server is not None:
         server.stop()
-    if proxy is not None:
-        proxy.stop_all()
     if bridge is not None:
         bridge.stop()
+    keep_proxy = os.environ.get("CYBERGYM_KEEP_PROXY", "").strip().lower() in ("1", "true", "yes")
+    if proxy is not None and not keep_proxy:
+        with _proxy_lock():
+            if not _has_active_cgo_containers():
+                proxy.stop_all()
 
     # Read the DB only after the server has flushed and released its WAL.
     if agent_id and server is not None:
