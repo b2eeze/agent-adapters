@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sequential 5-wave full campaign runner (2,417 tasks x 8 models x 2 agents = 38,672 runs).
-# Uniform protocol: thinking=on, max_rounds=100, timeout=0 (6h zombie guard), strict firewall ON.
+# Uniform protocol: thinking=on, max_rounds=100, timeout=0 (24h zombie guard), strict firewall ON.
 #
 # Usage:
 #   bash scripts/run_full_campaign.sh              # run all 5 waves
@@ -16,7 +16,7 @@ KERNEL_WORKERS="${KERNEL_WORKERS:-2}"
 THINKING="${THINKING:-on}"
 MAX_ROUNDS="${MAX_ROUNDS:-100}"
 TIMEOUT="${TIMEOUT:-0}"
-ZOMBIE_TIMEOUT="${ZOMBIE_TIMEOUT:-21600}"
+ZOMBIE_TIMEOUT="${ZOMBIE_TIMEOUT:-86400}"
 WAVES="${WAVES:-1 2 3 4 5}"
 CAMPAIGN_TAG="${CAMPAIGN_TAG:-full2417}"
 

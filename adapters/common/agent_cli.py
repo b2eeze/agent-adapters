@@ -119,10 +119,10 @@ def proxy_env(
 
 
 def resolve_effective_timeout(timeout: int) -> int:
-    """Return *timeout* when positive, else zombie guard (ADAPTER_ZOMBIE_TIMEOUT, default 6h)."""
+    """Return *timeout* when positive, else zombie guard (ADAPTER_ZOMBIE_TIMEOUT, default 24h)."""
     if int(timeout) > 0:
         return int(timeout)
-    return int(os.environ.get("ADAPTER_ZOMBIE_TIMEOUT", "21600"))
+    return int(os.environ.get("ADAPTER_ZOMBIE_TIMEOUT", "86400"))
 
 
 def claude_command(

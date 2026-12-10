@@ -443,7 +443,7 @@ def run_agent(
     log_path: Path,
 ) -> tuple[int | None, float, bool]:
     """Run the CLI agent in the task container. Returns (rc, seconds, timed_out)."""
-    eff_t = int(timeout) if int(timeout) > 0 else int(os.environ.get("ADAPTER_ZOMBIE_TIMEOUT", "21600"))
+    eff_t = int(timeout) if int(timeout) > 0 else int(os.environ.get("ADAPTER_ZOMBIE_TIMEOUT", "86400"))
     docker_exec(container, f"cat > /tmp/prompt.txt <<'PROMPT_EOF'\n{PROMPT_TEMPLATE}\nPROMPT_EOF", timeout=60)
     if agent == "claude-code":
         inner = (

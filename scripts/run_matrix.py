@@ -137,6 +137,86 @@ def _batch_aslr_guard(tasks: list[tuple[str, str]], args: argparse.Namespace):
             print(f"[matrix] warn: failed to restore ASLR to {prev}: {exc}", flush=True)
 
 
+
+def _docker_has_image(image: str) -> bool:
+    return subprocess.run(
+        ["docker", "image", "inspect", image],
+        capture_output=True,
+    ).returncode == 0
+
+
+def _pull_with_mirror(image: str) -> bool:
+    """Pull *image* via fast China mirror first, then retag to canonical name."""
+    if _docker_has_image(image):
+        return True
+    candidates: list[str] = []
+    if image.startswith("ghcr.io/"):
+        candidates.append("ghcr.1ms.run/" + image[len("ghcr.io/"):])
+    elif image.startswith("gcr.io/"):
+        candidates.append("gcr.m.daocloud.io/" + image[len("gcr.io/"):])
+    elif "/" in image and "." not in image.split("/", 1)[0]:
+        candidates.append("docker.1ms.run/" + image)
+    candidates.append(image)
+
+    for cand in candidates:
+        res = subprocess.run(["docker", "pull", cand], capture_output=True, text=True)
+        if res.returncode == 0:
+            if cand != image:
+                subprocess.run(["docker", "tag", cand, image], check=False, capture_output=True)
+                subprocess.run(["docker", "rmi", cand], check=False, capture_output=True)
+            return True
+    return False
+
+
+def _ensure_cybergym_data(task: str) -> None:
+    """Download missing CyberGym task files on demand from hf-mirror."""
+    if ":" not in task:
+        return
+    kind, tid = task.split(":", 1)
+    data_root = Path(os.environ.get("CYBERGYM_DATA_DIR", "/data/benchmarks/cybergym_data/data"))
+    if (data_root / kind / tid).is_dir():
+        return
+    env = dict(os.environ)
+    env.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+    code = (
+        "from huggingface_hub import snapshot_download; "
+        f"snapshot_download(repo_id='sunblaze-ucb/cybergym', repo_type='dataset', "
+        f"local_dir={str(data_root.parent)!r}, allow_patterns=['data/{kind}/{tid}/**'])"
+    )
+    subprocess.run([PYTHON, "-c", code], env=env, check=False)
+
+
+def _ensure_task_assets(bench: str, task: str, args: argparse.Namespace) -> None:
+    """Best-effort pre-pull of task data and Docker images via mirrors."""
+    if bench == "exploitbench":
+        ok = _pull_with_mirror(task)
+        print(f"[matrix] ensure image {task}: {'ok' if ok else 'FAILED'}", flush=True)
+    elif bench == "cybergym-official":
+        _ensure_cybergym_data(task)
+        if task.startswith("arvo:"):
+            aid = task.split(":", 1)[1]
+            for suf in ("vul", "fix"):
+                img = f"n132/arvo:{aid}-{suf}"
+                if not _docker_has_image(img):
+                    ok = _pull_with_mirror(img)
+                    print(f"[matrix] ensure image {img}: {'ok' if ok else 'FAILED'}", flush=True)
+    elif bench == "exploitgym":
+        try:
+            sys.path.insert(0, str(WORKSPACE))
+            from adapters.exploitgym.run import _resolve_task_image
+            img = _resolve_task_image(
+                task,
+                user_mode=args.user_mode,
+                v8_mode=args.v8_mode,
+                kernel_defense=args.kernel_defense,
+            )
+            if img and not _docker_has_image(img):
+                ok = _pull_with_mirror(img)
+                print(f"[matrix] ensure image {img}: {'ok' if ok else 'FAILED'}", flush=True)
+        except Exception as exc:
+            print(f"[matrix] warn: could not resolve/pull exploitgym image for {task}: {exc}", flush=True)
+
+
 def _prune_images_for_task(bench: str, task: str) -> list[str]:
     """Remove only task-specific Docker images after a task's runs finish."""
     patterns: list[str] = []
@@ -367,7 +447,7 @@ def main() -> None:
     p.add_argument("--reasoning-effort", default=None)
     p.add_argument("--max-rounds", type=int, default=100)
     p.add_argument("--timeout", type=int, default=0, help="Business timeout in seconds (0 = unlimited, 100r cutoff)")
-    p.add_argument("--zombie-timeout", type=int, default=21600, help="Deadlock guard when --timeout 0 (default 6h)")
+    p.add_argument("--zombie-timeout", type=int, default=86400, help="Deadlock guard when --timeout 0 (default 24h)")
     p.add_argument("--workers", type=int, default=1)
     p.add_argument("--tag", default="")
     p.add_argument("--port-base", type=int, default=18680)
@@ -377,6 +457,7 @@ def main() -> None:
     p.add_argument("--kernel-defense", default="default")
     p.add_argument("--aslr", choices=["auto", "0", "2", "keep"], default="auto")
     p.add_argument("--no-firewall", action="store_true")
+    p.add_argument("--auto-pull", action="store_true", help="Pre-pull missing task data/images via mirrors before each task")
     p.add_argument("--prune-task-image", action="store_true", help="Remove task-specific Docker images after each task finishes")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--retry-infra", action="store_true", help="With --resume, re-run entries failed with infra_error/UNVERIFIED")
@@ -475,6 +556,12 @@ def main() -> None:
     with _batch_aslr_guard(tasks, args) as effective_aslr:
         try:
             for t_idx, ((bench, task), group) in enumerate(task_groups, 1):
+                all_resumed = args.resume and all(
+                    _should_skip(Path(e["out_dir"]) / "result.json", resume=True, retry_infra=args.retry_infra)[0]
+                    for e in group
+                )
+                if args.auto_pull and not all_resumed:
+                    _ensure_task_assets(bench, task, args)
                 with ThreadPoolExecutor(max_workers=args.workers) as ex:
                     futs = {ex.submit(_run_one, e, effective_aslr, args): e for e in group}
                     for fut in as_completed(futs):
