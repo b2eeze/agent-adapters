@@ -71,7 +71,7 @@ run_wave() {
 
 for w in $WAVES; do
   case "$w" in
-    1) run_wave wave1_eb     manifests/wave1_exploitbench_v8v1.txt        "$WORKERS" ;;
+    1) run_wave wave1_eb     manifests/wave1_exploitbench_v8v1.txt        "$WORKERS" --task-window 2 --prefetch 1 ;;
     2) run_wave wave2_eg_v8  manifests/wave2_exploitgym_v8.txt            "$WORKERS" --v8-mode nodefense ;;
     3) run_wave wave3_eg_usr manifests/wave3_exploitgym_user.txt          "$WORKERS" --user-mode exp.none --aslr auto ;;
     4) run_wave wave4_cg     manifests/wave4_cybergym_official_level1.txt "$CGO_WORKERS" --cg-difficulty level1 ;;
