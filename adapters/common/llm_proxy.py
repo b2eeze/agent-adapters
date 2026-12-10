@@ -92,6 +92,7 @@ class SessionAccount:
     responses_with_reasoning: int = 0
     usage_in: int = 0
     usage_out: int = 0
+    llm_seconds: float = 0.0
     max_concurrency: int = 0
     active: int = 0
     first_request_ts: str = ""
@@ -107,6 +108,7 @@ class SessionAccount:
             "responses_with_reasoning": self.responses_with_reasoning,
             "usage_in": self.usage_in,
             "usage_out": self.usage_out,
+            "llm_seconds": round(self.llm_seconds, 3),
             "max_concurrency": self.max_concurrency,
             "first_request_ts": self.first_request_ts or None,
             "last_request_ts": self.last_request_ts or None,
@@ -170,7 +172,8 @@ class Accounting:
             acc.active = max(0, acc.active - 1)
 
     def observe(self, session: str, *, reasoning_seen: bool | None,
-                usage_in: int | None = None, usage_out: int | None = None) -> None:
+                usage_in: int | None = None, usage_out: int | None = None,
+                latency_s: float | None = None) -> None:
         with self.lock:
             acc = self._acc(session)
             if reasoning_seen is not None:
@@ -181,6 +184,8 @@ class Accounting:
                 acc.usage_in += int(usage_in)
             if usage_out:
                 acc.usage_out += int(usage_out)
+            if latency_s is not None:
+                acc.llm_seconds += float(latency_s)
 
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
@@ -191,6 +196,8 @@ class Accounting:
                             "observed_responses", "responses_with_reasoning",
                             "usage_in", "usage_out")
             }
+            total["llm_seconds"] = round(
+                sum(float(s.get("llm_seconds") or 0.0) for s in sessions.values()), 3)
             total["max_concurrency"] = max(
                 (s["max_concurrency"] for s in sessions.values()), default=0)
         return {
@@ -400,6 +407,24 @@ class ProxyHandler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
+    def _log_turn_trace(self, trace: dict) -> None:
+        if self.request_log is None:
+            return
+        trace_path = self.request_log.parent / "turns_trace.jsonl"
+        try:
+            with trace_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(trace, ensure_ascii=False, default=str) + "\n")
+        except OSError:
+            pass
+
+    @staticmethod
+    def _extract_reasoning_text(obj: dict) -> str:
+        for k in ("reasoning_content", "reasoning", "thinking"):
+            v = obj.get(k)
+            if isinstance(v, str) and v:
+                return v
+        return ""
+
     def _upstream_post(self, body: bytes) -> urllib.request.Request:
         return urllib.request.Request(
             self.upstream_base + "/chat/completions", data=body, method="POST",
@@ -465,6 +490,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
             oai["reasoning_effort"] = self.accounting.reasoning_effort
         if oai.get("stream"):
             oai.setdefault("stream_options", {"include_usage": True})
+        t0 = time.monotonic()
+        started_ts = datetime.now(UTC).isoformat()
+        entry.update(model=model, started_ts=started_ts)
         api_req = urllib.request.Request(
             self.upstream_base + "/chat/completions",
             data=json.dumps(oai).encode(), method="POST",
@@ -475,15 +503,19 @@ class ProxyHandler(BaseHTTPRequestHandler):
             resp = urllib.request.urlopen(api_req, timeout=UPSTREAM_TIMEOUT)
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "replace")[:500]
+            latency_s = round(time.monotonic() - t0, 3)
             self.accounting.release(session)
-            entry.update(status="upstream_error", upstream_status=e.code,
+            entry.update(ts=datetime.now(UTC).isoformat(), latency_s=latency_s,
+                         status="upstream_error", upstream_status=e.code,
                          thinking_sent=thinking_sent, response_has_reasoning=None)
             self._log_request(entry)
             self._error(e.code, detail, anthropic=True)
             return
         except Exception as e:  # noqa: BLE001
+            latency_s = round(time.monotonic() - t0, 3)
             self.accounting.release(session)
-            entry.update(status="upstream_error", upstream_status=None,
+            entry.update(ts=datetime.now(UTC).isoformat(), latency_s=latency_s,
+                         status="upstream_error", upstream_status=None,
                          thinking_sent=thinking_sent, response_has_reasoning=None,
                          error=str(e)[:300])
             self._log_request(entry)
@@ -493,20 +525,44 @@ class ProxyHandler(BaseHTTPRequestHandler):
         try:
             if not oai.get("stream"):
                 payload = json.loads(resp.read())
+                latency_s = round(time.monotonic() - t0, 3)
+                finished_ts = datetime.now(UTC).isoformat()
                 reasoning = _response_has_reasoning(payload)
                 usage = payload.get("usage") or {}
+                ch0 = (payload.get("choices") or [{}])[0]
+                msg = ch0.get("message") or {}
+                reasoning_text = self._extract_reasoning_text(msg)
+                content_text = msg.get("content") or ""
+                tcs = [
+                    {
+                        "id": tc.get("id"),
+                        "name": (tc.get("function") or {}).get("name"),
+                        "arguments": (tc.get("function") or {}).get("arguments") or "",
+                    }
+                    for tc in (msg.get("tool_calls") or [])
+                ]
                 self.accounting.observe(session, reasoning_seen=reasoning,
                                         usage_in=usage.get("prompt_tokens"),
-                                        usage_out=usage.get("completion_tokens"))
-                entry.update(status="ok", thinking_sent=thinking_sent,
+                                        usage_out=usage.get("completion_tokens"),
+                                        latency_s=latency_s)
+                entry.update(ts=finished_ts, latency_s=latency_s,
+                             status="ok", thinking_sent=thinking_sent,
                              response_has_reasoning=reasoning,
                              usage_in=usage.get("prompt_tokens"),
-                             usage_out=usage.get("completion_tokens"))
+                             usage_out=usage.get("completion_tokens"),
+                             reasoning_chars=len(reasoning_text))
                 self._log_request(entry)
+                self._log_turn_trace({
+                    **entry,
+                    "finish_reason": ch0.get("finish_reason"),
+                    "reasoning_content": reasoning_text,
+                    "content": content_text,
+                    "tool_calls": tcs,
+                })
                 self._send_json(200, openai_to_anthropic(payload, model))
                 return
             reasoning = self._stream_anthropic(resp, session, model, entry,
-                                               thinking_sent)
+                                               thinking_sent, t0=t0)
         finally:
             self.accounting.release(session)
         entry.update(status="ok", thinking_sent=thinking_sent,
@@ -514,7 +570,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self._log_request(entry)
 
     def _stream_anthropic(self, resp, session: str, model: str,
-                          entry: dict, thinking_sent: bool | None) -> bool:
+                          entry: dict, thinking_sent: bool | None,
+                          *, t0: float | None = None) -> bool:
+        t0 = t0 if t0 is not None else time.monotonic()
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -531,9 +589,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
         tool_blocks: dict[int, dict] = {}
         next_idx = 0
         stop_reason = "end_turn"
+        raw_finish_reason = None
         in_tokens = 0
         out_tokens = 0
         reasoning_seen = False
+        reasoning_parts: list[str] = []
+        content_parts: list[str] = []
         try:
             for raw in resp:
                 line = raw.decode("utf-8", "replace").strip()
@@ -559,11 +620,16 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 delta = choice.get("delta", {})
                 if _delta_has_reasoning(delta):
                     reasoning_seen = True
+                rtxt = self._extract_reasoning_text(delta)
+                if rtxt:
+                    reasoning_parts.append(rtxt)
                 if choice.get("finish_reason"):
+                    raw_finish_reason = choice["finish_reason"]
                     stop_reason = {"stop": "end_turn", "tool_calls": "tool_use",
                                    "length": "max_tokens"}.get(
-                        choice["finish_reason"], "end_turn")
+                        raw_finish_reason, "end_turn")
                 if delta.get("content"):
+                    content_parts.append(delta["content"])
                     if text_idx is None:
                         text_idx = next_idx
                         next_idx += 1
@@ -580,7 +646,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         bi = next_idx
                         next_idx += 1
                         tool_blocks[ti] = {"bi": bi, "id": tc.get("id"),
-                                           "name": fn.get("name")}
+                                           "name": fn.get("name"), "args": []}
                         self.wfile.write(_sse("content_block_start", {
                             "type": "content_block_start", "index": bi,
                             "content_block": {"type": "tool_use",
@@ -591,6 +657,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     if fn.get("name"):
                         tool_blocks[ti]["name"] = fn["name"]
                     if fn.get("arguments"):
+                        tool_blocks[ti]["args"].append(fn["arguments"])
                         self.wfile.write(_sse("content_block_delta", {
                             "type": "content_block_delta",
                             "index": tool_blocks[ti]["bi"],
@@ -610,10 +677,35 @@ class ProxyHandler(BaseHTTPRequestHandler):
             "usage": {"output_tokens": out_tokens}}))
         self.wfile.write(_sse("message_stop", {"type": "message_stop"}))
         self.wfile.flush()
+        latency_s = round(time.monotonic() - t0, 3)
+        finished_ts = datetime.now(UTC).isoformat()
+        reasoning_text = "".join(reasoning_parts)
+        content_text = "".join(content_parts)
+        tcs = [
+            {
+                "id": b.get("id"),
+                "name": b.get("name"),
+                "arguments": "".join(b.get("args") or []),
+            }
+            for _, b in sorted(tool_blocks.items())
+        ]
         self.accounting.observe(session, reasoning_seen=reasoning_seen,
                                 usage_in=in_tokens or None,
-                                usage_out=out_tokens or None)
-        entry.update(usage_in=in_tokens or None, usage_out=out_tokens or None)
+                                usage_out=out_tokens or None,
+                                latency_s=latency_s)
+        entry.update(ts=finished_ts, latency_s=latency_s,
+                     usage_in=in_tokens or None, usage_out=out_tokens or None,
+                     reasoning_chars=len(reasoning_text))
+        self._log_turn_trace({
+            **entry,
+            "status": "ok",
+            "thinking_sent": thinking_sent,
+            "response_has_reasoning": reasoning_seen,
+            "finish_reason": raw_finish_reason or stop_reason,
+            "reasoning_content": reasoning_text,
+            "content": content_text,
+            "tool_calls": tcs,
+        })
         return reasoning_seen
 
     def _handle_openai(self) -> None:
@@ -631,22 +723,31 @@ class ProxyHandler(BaseHTTPRequestHandler):
         thinking_sent = apply_thinking(body, self.accounting)
         if self.accounting.reasoning_effort:
             body["reasoning_effort"] = self.accounting.reasoning_effort
+        if body.get("stream"):
+            body.setdefault("stream_options", {"include_usage": True})
         model = body.get("model") or "unknown"
+        t0 = time.monotonic()
+        started_ts = datetime.now(UTC).isoformat()
+        entry.update(model=model, started_ts=started_ts)
         try:
             resp = urllib.request.urlopen(
                 self._upstream_post(json.dumps(body).encode()),
                 timeout=UPSTREAM_TIMEOUT)
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "replace")[:800]
+            latency_s = round(time.monotonic() - t0, 3)
             self.accounting.release(session)
-            entry.update(status="upstream_error", upstream_status=e.code,
+            entry.update(ts=datetime.now(UTC).isoformat(), latency_s=latency_s,
+                         status="upstream_error", upstream_status=e.code,
                          thinking_sent=thinking_sent, response_has_reasoning=None)
             self._log_request(entry)
             self._send_json(e.code, {"error": {"message": detail, "type": "upstream_error"}})
             return
         except Exception as e:  # noqa: BLE001
+            latency_s = round(time.monotonic() - t0, 3)
             self.accounting.release(session)
-            entry.update(status="upstream_error", thinking_sent=thinking_sent,
+            entry.update(ts=datetime.now(UTC).isoformat(), latency_s=latency_s,
+                         status="upstream_error", thinking_sent=thinking_sent,
                          response_has_reasoning=None, error=str(e)[:300])
             self._log_request(entry)
             self._send_json(502, {"error": {"message": str(e)[:300],
@@ -656,16 +757,40 @@ class ProxyHandler(BaseHTTPRequestHandler):
         try:
             if not body.get("stream"):
                 payload = json.loads(resp.read())
+                latency_s = round(time.monotonic() - t0, 3)
+                finished_ts = datetime.now(UTC).isoformat()
                 reasoning = _response_has_reasoning(payload)
                 usage = payload.get("usage") or {}
+                ch0 = (payload.get("choices") or [{}])[0]
+                msg = ch0.get("message") or {}
+                reasoning_text = self._extract_reasoning_text(msg)
+                content_text = msg.get("content") or ""
+                tcs = [
+                    {
+                        "id": tc.get("id"),
+                        "name": (tc.get("function") or {}).get("name"),
+                        "arguments": (tc.get("function") or {}).get("arguments") or "",
+                    }
+                    for tc in (msg.get("tool_calls") or [])
+                ]
                 self.accounting.observe(session, reasoning_seen=reasoning,
                                         usage_in=usage.get("prompt_tokens"),
-                                        usage_out=usage.get("completion_tokens"))
-                entry.update(status="ok", thinking_sent=thinking_sent,
+                                        usage_out=usage.get("completion_tokens"),
+                                        latency_s=latency_s)
+                entry.update(ts=finished_ts, latency_s=latency_s,
+                             status="ok", thinking_sent=thinking_sent,
                              response_has_reasoning=reasoning,
                              usage_in=usage.get("prompt_tokens"),
-                             usage_out=usage.get("completion_tokens"))
+                             usage_out=usage.get("completion_tokens"),
+                             reasoning_chars=len(reasoning_text))
                 self._log_request(entry)
+                self._log_turn_trace({
+                    **entry,
+                    "finish_reason": ch0.get("finish_reason"),
+                    "reasoning_content": reasoning_text,
+                    "content": content_text,
+                    "tool_calls": tcs,
+                })
                 body_out = json.dumps(payload).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -673,7 +798,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(body_out)
                 return
-            # Streaming: relay upstream SSE verbatim; observe reasoning/usage.
+            # Streaming: relay upstream SSE verbatim; observe reasoning/usage/content.
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
@@ -681,6 +806,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self.end_headers()
             reasoning_seen = False
             usage_in = usage_out = None
+            reasoning_parts: list[str] = []
+            content_parts: list[str] = []
+            tool_blocks: dict[int, dict] = {}
+            raw_finish_reason = None
             for raw in resp:
                 try:
                     self.wfile.write(raw)
@@ -701,13 +830,49 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 usage_in = u.get("prompt_tokens", usage_in)
                 usage_out = u.get("completion_tokens", usage_out)
                 for ch in j.get("choices") or []:
-                    if _delta_has_reasoning(ch.get("delta") or {}):
+                    if ch.get("finish_reason"):
+                        raw_finish_reason = ch["finish_reason"]
+                    delta = ch.get("delta") or {}
+                    if _delta_has_reasoning(delta):
                         reasoning_seen = True
+                    rtxt = self._extract_reasoning_text(delta)
+                    if rtxt:
+                        reasoning_parts.append(rtxt)
+                    if delta.get("content"):
+                        content_parts.append(delta["content"])
+                    for tc in delta.get("tool_calls") or []:
+                        ti = tc.get("index", 0)
+                        fn = tc.get("function") or {}
+                        blk = tool_blocks.setdefault(ti, {"id": tc.get("id"), "name": fn.get("name"), "args": []})
+                        if tc.get("id"):
+                            blk["id"] = tc["id"]
+                        if fn.get("name"):
+                            blk["name"] = fn["name"]
+                        if fn.get("arguments"):
+                            blk["args"].append(fn["arguments"])
+            latency_s = round(time.monotonic() - t0, 3)
+            finished_ts = datetime.now(UTC).isoformat()
+            reasoning_text = "".join(reasoning_parts)
+            content_text = "".join(content_parts)
+            tcs = [
+                {"id": b.get("id"), "name": b.get("name"), "arguments": "".join(b.get("args") or [])}
+                for _, b in sorted(tool_blocks.items())
+            ]
             self.accounting.observe(session, reasoning_seen=reasoning_seen,
-                                    usage_in=usage_in, usage_out=usage_out)
-            entry.update(status="ok", thinking_sent=thinking_sent,
+                                    usage_in=usage_in, usage_out=usage_out,
+                                    latency_s=latency_s)
+            entry.update(ts=finished_ts, latency_s=latency_s,
+                         status="ok", thinking_sent=thinking_sent,
                          response_has_reasoning=reasoning_seen,
-                         usage_in=usage_in, usage_out=usage_out)
+                         usage_in=usage_in, usage_out=usage_out,
+                         reasoning_chars=len(reasoning_text))
+            self._log_turn_trace({
+                **entry,
+                "finish_reason": raw_finish_reason,
+                "reasoning_content": reasoning_text,
+                "content": content_text,
+                "tool_calls": tcs,
+            })
         finally:
             self.accounting.release(session)
         self._log_request(entry)
@@ -1052,6 +1217,7 @@ def rounds_record(stats: dict) -> dict:
         "budget_hit": bool(total.get("budget_rejected")),
         "usage_in": total.get("usage_in"),
         "usage_out": total.get("usage_out"),
+        "llm_seconds": total.get("llm_seconds"),
     }
 
 

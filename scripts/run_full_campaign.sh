@@ -26,9 +26,11 @@ run_wave() {
   local workers="$3"
   shift 3
   echo "=== [$(date -u +%FT%TZ)] START $tag (workers=$workers manifest=$manifest) ==="
-  .venv/bin/python scripts/run_matrix.py     --task-file "$manifest"     --models "$MODELS"     --agents "$AGENTS"     --thinking "$THINKING"     --max-rounds "$MAX_ROUNDS"     --timeout "$TIMEOUT"     --zombie-timeout "$ZOMBIE_TIMEOUT"     --workers "$workers"     --prune-task-image     --resume     --tag "${CAMPAIGN_TAG}_${tag}"     "$@"
+  .venv/bin/python scripts/run_matrix.py     --task-file "$manifest"     --models "$MODELS"     --agents "$AGENTS"     --thinking "$THINKING"     --max-rounds "$MAX_ROUNDS"     --timeout "$TIMEOUT"     --zombie-timeout "$ZOMBIE_TIMEOUT"     --workers "$workers"     --prune-task-image     --resume     --store-dir "$STORE_DIR" \
+    --tag "${CAMPAIGN_TAG}_${tag}"     "$@"
   echo "=== [$(date -u +%FT%TZ)] RETRY-INFRA $tag ==="
-  .venv/bin/python scripts/run_matrix.py     --task-file "$manifest"     --models "$MODELS"     --agents "$AGENTS"     --thinking "$THINKING"     --max-rounds "$MAX_ROUNDS"     --timeout "$TIMEOUT"     --zombie-timeout "$ZOMBIE_TIMEOUT"     --workers "$workers"     --prune-task-image     --resume     --retry-infra     --tag "${CAMPAIGN_TAG}_${tag}"     "$@"
+  .venv/bin/python scripts/run_matrix.py     --task-file "$manifest"     --models "$MODELS"     --agents "$AGENTS"     --thinking "$THINKING"     --max-rounds "$MAX_ROUNDS"     --timeout "$TIMEOUT"     --zombie-timeout "$ZOMBIE_TIMEOUT"     --workers "$workers"     --prune-task-image     --resume     --retry-infra     --store-dir "$STORE_DIR" \
+    --tag "${CAMPAIGN_TAG}_${tag}"     "$@"
   echo "=== [$(date -u +%FT%TZ)] DONE $tag ==="
 }
 

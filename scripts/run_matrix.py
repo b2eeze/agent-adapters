@@ -20,6 +20,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 WORKSPACE = Path(__file__).resolve().parents[1]
+if str(WORKSPACE) not in sys.path:
+    sys.path.insert(0, str(WORKSPACE))
+from adapters.common.trajectory_store import export_run_record
+
 RUNS = WORKSPACE / "runs"
 PYTHON = sys.executable
 
@@ -389,9 +393,21 @@ def _summarize_md(records: list[dict], out_path: Path) -> None:
 def _run_one(entry: dict, effective_aslr: str, args: argparse.Namespace) -> dict:
     out_dir = Path(entry["out_dir"])
     result_path = out_dir / "result.json"
+    store_dir = Path(args.store_dir) if args.store_dir else None
     skip, existing = _should_skip(result_path, resume=args.resume, retry_infra=args.retry_infra)
     if skip:
-        return {**entry, "resumed": True, "returncode": 0, "result_json": existing}
+        rec_path = None
+        if store_dir is not None:
+            rec_path = export_run_record(
+                out_dir, store_dir,
+                benchmark=entry["benchmark"], task=entry["task"],
+                model=entry["model"], agent=entry["agent"],
+            )
+        return {
+            **entry, "resumed": True, "returncode": 0,
+            "result_json": existing,
+            "record_json": str(rec_path) if rec_path else None,
+        }
 
     out_dir.mkdir(parents=True, exist_ok=True)
     argv, env = _build_cmd(
@@ -415,6 +431,16 @@ def _run_one(entry: dict, effective_aslr: str, args: argparse.Namespace) -> dict
             rj = json.loads(result_path.read_text(encoding="utf-8"))
         except Exception:
             rj = None
+    rec_path = None
+    if store_dir is not None and result_path.is_file():
+        try:
+            rec_path = export_run_record(
+                out_dir, store_dir,
+                benchmark=entry["benchmark"], task=entry["task"],
+                model=entry["model"], agent=entry["agent"],
+            )
+        except Exception as exc:
+            print(f"[matrix] warn: trajectory export failed for {out_dir}: {exc}", flush=True)
     return {
         **entry,
         "resumed": False,
@@ -422,6 +448,7 @@ def _run_one(entry: dict, effective_aslr: str, args: argparse.Namespace) -> dict
         "matrix_wall_seconds": wall,
         "driver_log": str(log_path),
         "result_json": rj,
+        "record_json": str(rec_path) if rec_path else None,
     }
 
 
@@ -445,6 +472,11 @@ def main() -> None:
     p.add_argument("--zombie-timeout", type=int, default=86400, help="Deadlock guard when --timeout 0 (default 24h)")
     p.add_argument("--workers", type=int, default=1)
     p.add_argument("--tag", default="")
+    p.add_argument(
+        "--store-dir",
+        default=str(RUNS / "records"),
+        help="Export each run as a unified JSON at <store_dir>/<model>/<agent>/<benchmark>/<task>.json (empty to disable)",
+    )
     p.add_argument("--port-base", type=int, default=18680)
     p.add_argument("--cg-difficulty", default="level1")
     p.add_argument("--user-mode", default="exp.none")
