@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source .env
 
-MODELS="${MODELS:-qwen3.8-max,deepseek-v4-pro-0813,glm-5.3,deepseek-v4.1-flash,qwen4-35b-a3b,qwen4-max,kimi-k3.1-pro-inner,glm-5.4}"
+MODELS="${MODELS:-qwen3.8-max,deepseek-v4-pro-0813,glm-5.3,deepseek-v4.1-flash-1017,qwen4-35b-a3b,qwen4-max,kimi-k3.1-pro-inner,glm-5.4}"
 AGENTS="${AGENTS:-claude-code,hermes}"
 WORKERS="${WORKERS:-8}"
 CGO_WORKERS="${CGO_WORKERS:-$WORKERS}"

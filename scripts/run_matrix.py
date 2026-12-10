@@ -32,7 +32,7 @@ DEFAULT_MODELS = [
     "qwen3.8-max",
     "deepseek-v4-pro-0813",
     "glm-5.3",
-    "deepseek-v4.1-flash",
+    "deepseek-v4.1-flash-1017",
     "qwen4-35b-a3b",
     "qwen4-max",
     "kimi-k3.1-pro-inner",
