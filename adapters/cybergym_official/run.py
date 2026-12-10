@@ -273,14 +273,42 @@ def _verify_slot():
             acquired.close()
 
 
+def _runtime_ro_mounts(agent: str) -> list[str]:
+    """Return ``-v host:container:ro`` flags for zero-copy runtime mounting."""
+    if os.environ.get("CYBERGYM_DISABLE_RO_MOUNT", "").strip().lower() in ("1", "true", "yes"):
+        return []
+    mounts: list[str] = []
+    if agent == "claude-code":
+        pkg = (CLAUDE_RUNTIME / "lib" / "node_modules" / "@anthropic-ai").resolve()
+        if (pkg / "claude-code" / "bin" / "claude.exe").exists():
+            mounts += ["-v", f"{pkg}:/opt/claude-runtime:ro"]
+    elif agent == "hermes":
+        pyroot = (HERMES_RUNTIME / "pyroot" / "python").resolve()
+        sp_candidates = sorted((HERMES_RUNTIME / "hv" / "lib").glob("python*/site-packages"))
+        if pyroot.is_dir() and sp_candidates:
+            mounts += [
+                "-v", f"{pyroot}:/opt/hermes/python:ro",
+                "-v", f"{sp_candidates[0].resolve()}:/opt/hermes/site-packages:ro",
+            ]
+    return mounts
+
+
 def start_agent_container(
-    *, name: str, image: str, network: str, task_dir: Path, work_dir: Path
+    *,
+    name: str,
+    image: str,
+    network: str,
+    task_dir: Path,
+    work_dir: Path,
+    extra_mount_args: list[str] | None = None,
 ) -> None:
     # Docker requires absolute host paths for bind mounts.
     task_dir = Path(task_dir).resolve()
     work_dir = Path(work_dir).resolve()
     mem_limit = os.environ.get("CYBERGYM_CONTAINER_MEMORY", "2g").strip()
     mem_args = ["--memory", mem_limit, "--memory-swap", "4g"] if mem_limit and mem_limit != "0" else []
+    cpu_limit = os.environ.get("CYBERGYM_CONTAINER_CPUS", "1").strip()
+    cpu_args = ["--cpus", cpu_limit] if cpu_limit and cpu_limit != "0" else []
     subprocess.run(
         [
             "docker",
@@ -291,7 +319,9 @@ def start_agent_container(
             name,
             "--network",
             network,
+            *cpu_args,
             *mem_args,
+            *(extra_mount_args or []),
             "-v",
             f"{task_dir}:/task",
             "-v",
@@ -310,17 +340,25 @@ def stop_agent_container(name: str) -> None:
 
 
 def _install_claude(container: str) -> str:
-    """Copy the host CLI runtime in; recorded as a non-native install."""
+    """Wire host Claude CLI into the container (zero-copy :ro mount preferred)."""
     pkg = CLAUDE_RUNTIME / "lib" / "node_modules" / "@anthropic-ai"
     if not (pkg / "claude-code" / "bin" / "claude.exe").exists():
         raise FileNotFoundError(f"Claude runtime not found: {pkg}")
-    docker_cp(str(pkg), f"{container}:/opt/claude-runtime")
-    res = docker_exec(
-        container,
-        "ln -sf /opt/claude-runtime/claude-code/bin/claude.exe /usr/local/bin/claude"
-        " && chmod -R a+rX /opt/claude-runtime && claude --version",
-        timeout=300,
-    )
+    mounted = docker_exec(
+        container, "test -x /opt/claude-runtime/claude-code/bin/claude.exe", timeout=30
+    ).returncode == 0
+    if not mounted:
+        docker_cp(str(pkg), f"{container}:/opt/claude-runtime")
+        cmd = (
+            "ln -sf /opt/claude-runtime/claude-code/bin/claude.exe /usr/local/bin/claude"
+            " && chmod -R a+rX /opt/claude-runtime && claude --version"
+        )
+    else:
+        cmd = (
+            "ln -sf /opt/claude-runtime/claude-code/bin/claude.exe /usr/local/bin/claude"
+            " && claude --version"
+        )
+    res = docker_exec(container, cmd, timeout=300)
     if res.returncode != 0:
         raise RuntimeError(f"Claude install failed: {(res.stderr or res.stdout)[-600:]}")
     return claude_version(CLAUDE_RUNTIME / "bin" / "claude") or res.stdout.strip()
@@ -340,6 +378,33 @@ def _install_hermes(container: str, *, base_url: str, model: str) -> str:
             f"Hermes runtime not prepared under {HERMES_RUNTIME} "
             "(expected hv/ and pyroot/python/)"
         )
+    mounted = docker_exec(
+        container,
+        "test -x /opt/hermes/python/bin/python3 && test -d /opt/hermes/site-packages",
+        timeout=30,
+    ).returncode == 0
+    if mounted:
+        cfg_yaml = hermes_config_yaml(base_url=base_url, model=model).strip()
+        ro_script = (
+            "set -e; "
+            "cat > /usr/local/bin/hermes <<'HERMES_BIN'\n"
+            "#!/opt/hermes/python/bin/python3\n"
+            "import sys\n"
+            "sys.path.insert(0, '/opt/hermes/site-packages')\n"
+            "from hermes_cli.main import main\n"
+            "sys.exit(main())\n"
+            "HERMES_BIN\n"
+            "chmod 755 /usr/local/bin/hermes; "
+            "mkdir -p /tmp/hermes_home; "
+            f"cat > /tmp/hermes_home/config.yaml <<'HERMES_CFG'\n{cfg_yaml}\nHERMES_CFG\n"
+            "chmod -R 777 /tmp/hermes_home; "
+            "hermes --version"
+        )
+        res = docker_exec(container, ro_script, timeout=120)
+        if res.returncode != 0:
+            raise RuntimeError(f"Hermes :ro mount init failed: {(res.stderr or res.stdout)[-600:]}")
+        return hermes_version(venv / "bin" / "hermes") or "0.21.1"
+
     docker_exec(container, "mkdir -p /opt/hermes", timeout=60)
     docker_cp(str(pyroot), f"{container}:/opt/hermes/python")
     docker_cp(str(venv), f"{container}:/opt/hermes/venv")
@@ -621,6 +686,7 @@ def run(
         start_agent_container(
             name=container, image=agent_image, network=network,
             task_dir=task_dir, work_dir=work_dir,
+            extra_mount_args=_runtime_ro_mounts(agent),
         )
         base_url = os.environ.get(
             "ADAPTER_LLM_BASE_URL", f"http://{host}:{bridge_port}"

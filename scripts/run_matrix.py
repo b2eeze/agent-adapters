@@ -492,6 +492,7 @@ def main() -> None:
     p.add_argument("--aslr", choices=["auto", "0", "2", "keep"], default="auto")
     p.add_argument("--no-firewall", action="store_true")
     p.add_argument("--auto-pull", action="store_true", help="Pre-pull missing task data/images via mirrors before each task")
+    p.add_argument("--prefetch", type=int, default=2, help="With --auto-pull, asynchronously prefetch this many upcoming tasks ahead (0 to disable)")
     p.add_argument("--prune-task-image", action="store_true", help="Remove task-specific Docker images after each task finishes")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--retry-infra", action="store_true", help="With --resume, re-run entries failed with infra_error/UNVERIFIED")
@@ -605,6 +606,31 @@ def main() -> None:
     )
 
     with _batch_aslr_guard(tasks, args) as effective_aslr:
+        prefetch_ex = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="prefetch")
+            if args.auto_pull and args.prefetch > 0
+            else None
+        )
+        prefetch_futs: dict[int, object] = {}
+
+        def _is_group_all_resumed(group: list[dict]) -> bool:
+            return args.resume and all(
+                _should_skip(Path(e["out_dir"]) / "result.json", resume=True, retry_infra=args.retry_infra)[0]
+                for e in group
+            )
+
+        def _schedule_prefetch(start_idx: int) -> None:
+            if prefetch_ex is None:
+                return
+            horizon = min(len(task_groups), start_idx + max_active_tasks + args.prefetch)
+            for idx in range(start_idx, horizon):
+                if idx in prefetch_futs:
+                    continue
+                (b, t), grp = task_groups[idx]
+                if _is_group_all_resumed(grp):
+                    continue
+                prefetch_futs[idx] = prefetch_ex.submit(_ensure_task_assets, b, t, args)
+
         try:
             with ThreadPoolExecutor(max_workers=args.workers) as ex:
                 next_task_idx = 0
@@ -614,21 +640,24 @@ def main() -> None:
 
                 def _admit_tasks() -> None:
                     nonlocal next_task_idx
+                    _schedule_prefetch(next_task_idx)
                     while next_task_idx < len(task_groups) and len(active_tasks) < max_active_tasks:
                         t_idx = next_task_idx
                         next_task_idx += 1
                         (bench, task), group = task_groups[t_idx]
-                        all_resumed = args.resume and all(
-                            _should_skip(Path(e["out_dir"]) / "result.json", resume=True, retry_infra=args.retry_infra)[0]
-                            for e in group
-                        )
+                        all_resumed = _is_group_all_resumed(group)
                         if args.auto_pull and not all_resumed:
-                            _ensure_task_assets(bench, task, args)
+                            pf = prefetch_futs.pop(t_idx, None)
+                            if pf is not None:
+                                pf.result()
+                            else:
+                                _ensure_task_assets(bench, task, args)
                         active_tasks[t_idx] = (bench, task)
                         remaining_for_task[t_idx] = len(group)
                         for e in group:
                             fut = ex.submit(_run_one, e, effective_aslr, args)
                             in_flight[fut] = (t_idx, e)
+                    _schedule_prefetch(next_task_idx)
 
                 _admit_tasks()
                 while in_flight:
@@ -666,6 +695,8 @@ def main() -> None:
                                     subprocess.run(["docker", "container", "prune", "-f"], capture_output=True)
                     _admit_tasks()
         finally:
+            if prefetch_ex is not None:
+                prefetch_ex.shutdown(wait=False)
             if has_cgo and args.workers > 1:
                 _cleanup_cgo_proxy_if_idle()
 
