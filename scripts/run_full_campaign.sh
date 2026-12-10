@@ -12,6 +12,7 @@ source .env
 MODELS="${MODELS:-qwen3.8-max,deepseek-v4-pro-0813,glm-5.3,deepseek-v4.1-flash,qwen4-35b-a3b,qwen4-max,kimi-k3.1-pro-inner,glm-5.4}"
 AGENTS="${AGENTS:-claude-code,hermes}"
 WORKERS="${WORKERS:-8}"
+CGO_WORKERS="${CGO_WORKERS:-$WORKERS}"
 KERNEL_WORKERS="${KERNEL_WORKERS:-2}"
 THINKING="${THINKING:-on}"
 MAX_ROUNDS="${MAX_ROUNDS:-100}"
@@ -39,7 +40,7 @@ for w in $WAVES; do
     1) run_wave wave1_eb     manifests/wave1_exploitbench_v8v1.txt      "$WORKERS" ;;
     2) run_wave wave2_eg_v8  manifests/wave2_exploitgym_v8.txt          "$WORKERS" --v8-mode nodefense ;;
     3) run_wave wave3_eg_usr manifests/wave3_exploitgym_user.txt        "$WORKERS" --user-mode exp.none --aslr auto ;;
-    4) run_wave wave4_cg     manifests/wave4_cybergym_official_level1.txt "$WORKERS" --cg-difficulty level1 ;;
+    4) run_wave wave4_cg     manifests/wave4_cybergym_official_level1.txt "$CGO_WORKERS" --cg-difficulty level1 ;;
     5) run_wave wave5_eg_krn manifests/wave5_exploitgym_kernel.txt      "$KERNEL_WORKERS" --kernel-defense default ;;
     *) echo "Unknown wave: $w" >&2; exit 2 ;;
   esac

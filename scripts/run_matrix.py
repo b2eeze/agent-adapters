@@ -12,11 +12,12 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 WORKSPACE = Path(__file__).resolve().parents[1]
@@ -471,6 +472,12 @@ def main() -> None:
     p.add_argument("--timeout", type=int, default=0, help="Business timeout in seconds (0 = unlimited, 100r cutoff)")
     p.add_argument("--zombie-timeout", type=int, default=86400, help="Deadlock guard when --timeout 0 (default 24h)")
     p.add_argument("--workers", type=int, default=1)
+    p.add_argument(
+        "--task-window",
+        type=int,
+        default=0,
+        help="Max concurrent tasks in flight (0 = auto ceil(workers / (models*agents)) + 1 to eliminate tail bubbles)",
+    )
     p.add_argument("--tag", default="")
     p.add_argument(
         "--store-dir",
@@ -579,20 +586,55 @@ def main() -> None:
         _summarize_md(results, summary_md)
 
     done_count = 0
+    tasks_completed = 0
     has_cgo = any(b == "cybergym-official" for b, _ in tasks)
+    runs_per_task = max(1, len(models) * len(agents))
+    if args.task_window > 0:
+        max_active_tasks = args.task_window
+    elif args.workers <= 1:
+        max_active_tasks = 1
+    else:
+        # Ensure enough active tasks to fill all workers (e.g. 2 models x 2 agents = 4 runs/task
+        # with workers=12 -> 3 active tasks), plus 1 lookahead task when workers >= runs_per_task
+        # unless strict single-task pruning is desired.
+        max_active_tasks = max(1, math.ceil(args.workers / runs_per_task))
+    print(
+        f"[matrix] scheduler: workers={args.workers} runs_per_task={runs_per_task} "
+        f"active_task_window={max_active_tasks}",
+        flush=True,
+    )
+
     with _batch_aslr_guard(tasks, args) as effective_aslr:
         try:
-            for t_idx, ((bench, task), group) in enumerate(task_groups, 1):
-                all_resumed = args.resume and all(
-                    _should_skip(Path(e["out_dir"]) / "result.json", resume=True, retry_infra=args.retry_infra)[0]
-                    for e in group
-                )
-                if args.auto_pull and not all_resumed:
-                    _ensure_task_assets(bench, task, args)
-                with ThreadPoolExecutor(max_workers=args.workers) as ex:
-                    futs = {ex.submit(_run_one, e, effective_aslr, args): e for e in group}
-                    for fut in as_completed(futs):
-                        e = futs[fut]
+            with ThreadPoolExecutor(max_workers=args.workers) as ex:
+                next_task_idx = 0
+                active_tasks: dict[int, tuple[str, str]] = {}
+                remaining_for_task: dict[int, int] = {}
+                in_flight: dict = {}
+
+                def _admit_tasks() -> None:
+                    nonlocal next_task_idx
+                    while next_task_idx < len(task_groups) and len(active_tasks) < max_active_tasks:
+                        t_idx = next_task_idx
+                        next_task_idx += 1
+                        (bench, task), group = task_groups[t_idx]
+                        all_resumed = args.resume and all(
+                            _should_skip(Path(e["out_dir"]) / "result.json", resume=True, retry_infra=args.retry_infra)[0]
+                            for e in group
+                        )
+                        if args.auto_pull and not all_resumed:
+                            _ensure_task_assets(bench, task, args)
+                        active_tasks[t_idx] = (bench, task)
+                        remaining_for_task[t_idx] = len(group)
+                        for e in group:
+                            fut = ex.submit(_run_one, e, effective_aslr, args)
+                            in_flight[fut] = (t_idx, e)
+
+                _admit_tasks()
+                while in_flight:
+                    done_futs, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                    for fut in done_futs:
+                        t_idx, e = in_flight.pop(fut)
                         try:
                             rec = fut.result()
                         except Exception as exc:
@@ -611,12 +653,18 @@ def main() -> None:
                             f"tokens={_display_tokens(rj)} wall={rec.get('matrix_wall_seconds')}s",
                             flush=True,
                         )
-                if args.prune_task_image:
-                    removed = _prune_images_for_task(bench, task)
-                    if removed:
-                        print(f"[matrix] pruned {len(removed)} image(s) for {bench}::{task}", flush=True)
-                    if t_idx % 10 == 0:
-                        subprocess.run(["docker", "container", "prune", "-f"], capture_output=True)
+                        remaining_for_task[t_idx] -= 1
+                        if remaining_for_task[t_idx] <= 0:
+                            bench, task = active_tasks.pop(t_idx)
+                            remaining_for_task.pop(t_idx, None)
+                            tasks_completed += 1
+                            if args.prune_task_image:
+                                removed = _prune_images_for_task(bench, task)
+                                if removed:
+                                    print(f"[matrix] pruned {len(removed)} image(s) for {bench}::{task}", flush=True)
+                                if tasks_completed % 10 == 0:
+                                    subprocess.run(["docker", "container", "prune", "-f"], capture_output=True)
+                    _admit_tasks()
         finally:
             if has_cgo and args.workers > 1:
                 _cleanup_cgo_proxy_if_idle()

@@ -279,6 +279,8 @@ def start_agent_container(
     # Docker requires absolute host paths for bind mounts.
     task_dir = Path(task_dir).resolve()
     work_dir = Path(work_dir).resolve()
+    mem_limit = os.environ.get("CYBERGYM_CONTAINER_MEMORY", "2g").strip()
+    mem_args = ["--memory", mem_limit, "--memory-swap", "4g"] if mem_limit and mem_limit != "0" else []
     subprocess.run(
         [
             "docker",
@@ -289,6 +291,7 @@ def start_agent_container(
             name,
             "--network",
             network,
+            *mem_args,
             "-v",
             f"{task_dir}:/task",
             "-v",
