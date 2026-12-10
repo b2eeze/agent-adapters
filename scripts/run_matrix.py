@@ -693,6 +693,7 @@ def main() -> None:
                                     print(f"[matrix] pruned {len(removed)} image(s) for {bench}::{task}", flush=True)
                                 if tasks_completed % 10 == 0:
                                     subprocess.run(["docker", "container", "prune", "-f"], capture_output=True)
+                                    subprocess.run(["docker", "image", "prune", "-f"], capture_output=True)
                     _admit_tasks()
         finally:
             if prefetch_ex is not None:
