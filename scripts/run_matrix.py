@@ -352,7 +352,7 @@ def _should_skip(result_path: Path, *, resume: bool, retry_infra: bool) -> tuple
     if retry_infra:
         fk = rj.get("failure_kind")
         vs = rj.get("verification_status")
-        if fk == "infra_error" or vs == "UNVERIFIED":
+        if fk in ("infra", "infra_error") or vs == "UNVERIFIED":
             return False, None
     return True, rj
 
