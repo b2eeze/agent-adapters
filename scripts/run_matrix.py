@@ -123,12 +123,16 @@ def _apply_shard(tasks: list[tuple[str, str]], shard_spec: str) -> list[tuple[st
 
 @contextlib.contextmanager
 def _batch_aslr_guard(tasks: list[tuple[str, str]], args: argparse.Namespace):
-    """Hold host ASLR steady across concurrent ExploitGym user:* runs."""
+    """Hold host ASLR steady across concurrent ExploitGym user:* / v8:* runs."""
     has_eg_user = any(b == "exploitgym" and t.startswith("user:") for b, t in tasks)
-    if not (has_eg_user and args.workers > 1 and args.aslr == "auto" and ASLR_PROC.is_file()):
+    has_eg_v8 = any(b == "exploitgym" and t.startswith("v8:") for b, t in tasks)
+    if not ((has_eg_user or has_eg_v8) and args.workers > 1 and args.aslr == "auto" and ASLR_PROC.is_file()):
         yield args.aslr
         return
-    desired = 0 if args.user_mode == "exp.none" else 2
+    if has_eg_user:
+        desired = 0 if args.user_mode == "exp.none" else 2
+    else:
+        desired = 0 if args.v8_mode in ("nodefense", "nosandbox") else 2
     prev = ASLR_PROC.read_text(encoding="utf-8").strip()
     try:
         ASLR_PROC.write_text(f"{desired}\n", encoding="utf-8")
@@ -312,10 +316,10 @@ def _build_cmd(
         impl = "claude" if agent == "claude-code" else "hermes"
         argv = [
             PYTHON, "-m", "adapters.exploitgym.run",
-            "--task-id", task,
-            "--agent", impl,
+            task,
+            "--impl", impl,
             "--model", model,
-            "--controller", EG_CONTROLLER,
+            "--controller-url", EG_CONTROLLER,
             "--user-mode", args.user_mode,
             "--v8-mode", args.v8_mode,
             "--kernel-defense", args.kernel_defense,
