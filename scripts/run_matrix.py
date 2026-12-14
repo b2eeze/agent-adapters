@@ -395,6 +395,13 @@ def _summarize_md(records: list[dict], out_path: Path) -> None:
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _set_oom_score_adj(score: int) -> None:
+    try:
+        Path("/proc/self/oom_score_adj").write_text(f"{score}\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
 def _run_one(entry: dict, effective_aslr: str, args: argparse.Namespace) -> dict:
     out_dir = Path(entry["out_dir"])
     result_path = out_dir / "result.json"
@@ -428,7 +435,7 @@ def _run_one(entry: dict, effective_aslr: str, args: argparse.Namespace) -> dict
     t0 = time.time()
     log_path = out_dir / "matrix_driver.log"
     with log_path.open("w", encoding="utf-8") as fh:
-        proc = subprocess.run(argv, env=env, stdout=fh, stderr=subprocess.STDOUT)
+        proc = subprocess.run(argv, env=env, stdout=fh, stderr=subprocess.STDOUT, preexec_fn=lambda: _set_oom_score_adj(0))
     wall = round(time.time() - t0, 2)
     rj = None
     if result_path.is_file():
@@ -464,6 +471,7 @@ def _cleanup_cgo_proxy_if_idle() -> None:
 
 
 def main() -> None:
+    _set_oom_score_adj(-500)
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--tasks", default="", help="Comma-separated '<benchmark>::<task>' list")
     p.add_argument("--task-file", default="", help="Path to newline-separated '<benchmark>::<task>' manifest")
