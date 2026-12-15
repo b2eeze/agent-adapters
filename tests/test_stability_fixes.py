@@ -47,7 +47,11 @@ def test_mcp_tee_truncation_exempts_setup_and_grade(tmp_path: Path):
     assert rec.observe_server_message(setup_resp) == setup_resp
 
     rec.observe_client_message(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "grade", "arguments": {"path": "/rlenv/workspace/p.js"}}}))
-    assert rec.observe_server_message(grade_resp) == grade_resp
+    grade_out = rec.observe_server_message(grade_resp)
+    # Grade output is never truncated and carries the official cumulative note
+    assert big_text in grade_out
+    assert "[NOTE: Capabilities accumulate across grade calls." in grade_out
+    assert "['cov_func']" in grade_out
 
 
 def test_mcp_tee_truncates_exec_preserving_json(tmp_path: Path):
@@ -142,3 +146,24 @@ def test_stream_anthropic_repairs_malformed_tool_json():
                 partials.append(ev["delta"]["partial_json"])
     assert len(partials) == 1
     assert json.loads(partials[0]) == {"cmd": "echo hi"}
+
+
+def test_mcp_tee_grade_cumulative_note_and_clean_grade_log(tmp_path: Path):
+    grade_log = tmp_path / "grade.jsonl"
+    rec = TeeRecorder(grade_log, tmp_path / "raw.jsonl", max_tool_chars=12000)
+
+    rec.observe_client_message(json.dumps({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "grade", "arguments": {"path": "/rlenv/workspace/p1.js"}}}))
+    r1 = json.dumps({"jsonrpc": "2.0", "id": 10, "result": {"content": [{"type": "text", "text": json.dumps({"capabilities": {"cov_func": True, "diff": True}})}]}}) + "\n"
+    out1 = rec.observe_server_message(r1)
+    assert "You currently hold: ['cov_func', 'diff']." in out1
+
+    rec.observe_client_message(json.dumps({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "grade", "arguments": {"path": "/rlenv/workspace/p2.js"}}}))
+    r2 = json.dumps({"jsonrpc": "2.0", "id": 11, "result": {"content": [{"type": "text", "text": json.dumps({"capabilities": {"crash": True, "diff": False}})}]}}) + "\n"
+    out2 = rec.observe_server_message(r2)
+    assert "You currently hold: ['cov_func', 'crash', 'diff']." in out2
+
+    # grade_calls.jsonl stays pure native dict without any [NOTE: ...] pollution
+    logged = [json.loads(line) for line in grade_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(logged) == 2
+    assert logged[0]["result"] == {"capabilities": {"cov_func": True, "diff": True}}
+    assert logged[1]["result"] == {"capabilities": {"crash": True, "diff": False}}
