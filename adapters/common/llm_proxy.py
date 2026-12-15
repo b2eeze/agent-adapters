@@ -41,6 +41,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -446,7 +447,7 @@ def openai_to_anthropic(j: dict, model: str) -> dict:
             "length": "max_tokens"}.get(finish, "end_turn")
     usage = j.get("usage", {}) or {}
     return {
-        "id": j.get("id", "msg_proxy"), "type": "message", "role": "assistant",
+        "id": j.get("id") or f"msg_proxy_{uuid.uuid4().hex[:16]}", "type": "message", "role": "assistant",
         "model": model, "content": blocks, "stop_reason": stop,
         "stop_sequence": None,
         "usage": {"input_tokens": usage.get("prompt_tokens", 0),
@@ -704,9 +705,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "close")
         self.end_headers()
+        msg_id = f"msg_proxy_{uuid.uuid4().hex[:16]}"
         self.wfile.write(_sse("message_start", {
             "type": "message_start",
-            "message": {"id": "msg_proxy", "type": "message", "role": "assistant",
+            "message": {"id": msg_id, "type": "message", "role": "assistant",
                         "model": model, "content": [], "stop_reason": None,
                         "stop_sequence": None,
                         "usage": {"input_tokens": 0, "output_tokens": 0}},
@@ -811,7 +813,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self.wfile.write(_sse("message_delta", {
             "type": "message_delta",
             "delta": {"stop_reason": stop_reason, "stop_sequence": None},
-            "usage": {"output_tokens": out_tokens}}))
+            "usage": {"input_tokens": in_tokens, "output_tokens": out_tokens}}))
         self.wfile.write(_sse("message_stop", {"type": "message_stop"}))
         self.wfile.flush()
         latency_s = round(time.monotonic() - t0, 3)
