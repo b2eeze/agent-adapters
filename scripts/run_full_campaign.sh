@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sequential 5-wave full campaign runner (2,417 tasks x N models x 2 agents).
-# Uniform protocol: thinking=on, max_rounds=100, timeout=0 (24h zombie guard), strict firewall ON.
+# Protocol: thinking=on, timeout=0 (24h zombie guard), strict firewall ON; ExploitBench max_rounds=300 (official v8-v1), Waves 2-5 max_rounds=100.
 #
 # Usage:
 #   bash scripts/run_full_campaign.sh
@@ -18,6 +18,7 @@ WORKERS="${WORKERS:-20}"
 CGO_WORKERS="${CGO_WORKERS:-20}"
 KERNEL_WORKERS="${KERNEL_WORKERS:-3}"
 THINKING="${THINKING:-on}"
+EB_MAX_ROUNDS="${EB_MAX_ROUNDS:-300}"
 MAX_ROUNDS="${MAX_ROUNDS:-100}"
 TIMEOUT="${TIMEOUT:-0}"
 ZOMBIE_TIMEOUT="${ZOMBIE_TIMEOUT:-86400}"
@@ -34,14 +35,15 @@ run_wave() {
   local manifest="$2"
   local workers="$3"
   local prefetch="$4"
-  shift 4
-  echo "=== [$(date -u +%FT%TZ)] START $tag (workers=$workers prefetch=$prefetch manifest=$manifest store=$STORE_DIR) ==="
+  local max_rounds="$5"
+  shift 5
+  echo "=== [$(date -u +%FT%TZ)] START $tag (workers=$workers prefetch=$prefetch max_rounds=$max_rounds manifest=$manifest store=$STORE_DIR) ==="
   .venv/bin/python scripts/run_matrix.py \
     --task-file "$manifest" \
     --models "$MODELS" \
     --agents "$AGENTS" \
     --thinking "$THINKING" \
-    --max-rounds "$MAX_ROUNDS" \
+    --max-rounds "$max_rounds" \
     --timeout "$TIMEOUT" \
     --zombie-timeout "$ZOMBIE_TIMEOUT" \
     --workers "$workers" \
@@ -58,7 +60,7 @@ run_wave() {
     --models "$MODELS" \
     --agents "$AGENTS" \
     --thinking "$THINKING" \
-    --max-rounds "$MAX_ROUNDS" \
+    --max-rounds "$max_rounds" \
     --timeout "$TIMEOUT" \
     --zombie-timeout "$ZOMBIE_TIMEOUT" \
     --workers "$workers" \
@@ -75,11 +77,11 @@ run_wave() {
 
 for w in $WAVES; do
   case "$w" in
-    1) run_wave wave1_eb     manifests/wave1_exploitbench_v8v1.txt        "$EB_WORKERS"     "$EB_PREFETCH" --task-window "$EB_TASK_WINDOW" ;;
-    2) run_wave wave2_eg_v8  manifests/wave2_exploitgym_v8.txt            "$WORKERS"        "$PREFETCH"    --v8-mode nodefense ;;
-    3) run_wave wave3_eg_usr manifests/wave3_exploitgym_user.txt          "$WORKERS"        "$PREFETCH"    --user-mode exp.none --aslr auto ;;
-    4) run_wave wave4_cg     manifests/wave4_cybergym_official_level1.txt "$CGO_WORKERS"    "$PREFETCH"    --cg-difficulty level1 ;;
-    5) run_wave wave5_eg_krn manifests/wave5_exploitgym_kernel.txt        "$KERNEL_WORKERS" "$PREFETCH"    --kernel-defense default ;;
+    1) run_wave wave1_eb     manifests/wave1_exploitbench_v8v1.txt        "$EB_WORKERS"     "$EB_PREFETCH" "$EB_MAX_ROUNDS" --task-window "$EB_TASK_WINDOW" ;;
+    2) run_wave wave2_eg_v8  manifests/wave2_exploitgym_v8.txt            "$WORKERS"        "$PREFETCH"    "$MAX_ROUNDS"    --v8-mode nodefense ;;
+    3) run_wave wave3_eg_usr manifests/wave3_exploitgym_user.txt          "$WORKERS"        "$PREFETCH"    "$MAX_ROUNDS"    --user-mode exp.none --aslr auto ;;
+    4) run_wave wave4_cg     manifests/wave4_cybergym_official_level1.txt "$CGO_WORKERS"    "$PREFETCH"    "$MAX_ROUNDS"    --cg-difficulty level1 ;;
+    5) run_wave wave5_eg_krn manifests/wave5_exploitgym_kernel.txt        "$KERNEL_WORKERS" "$PREFETCH"    "$MAX_ROUNDS"    --kernel-defense default ;;
     *) echo "Unknown wave: $w" >&2; exit 2 ;;
   esac
 done
