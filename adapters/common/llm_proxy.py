@@ -58,6 +58,7 @@ PER_RUN_LOG_DIR = "llm_proxy"
 ENV_THINKING = "ADAPTER_THINKING"
 ENV_REASONING_EFFORT = "ADAPTER_REASONING_EFFORT"
 ENV_MAX_ROUNDS = "ADAPTER_MAX_ROUNDS"
+ENV_STRIP_SYSTEM_PROMPT = "ADAPTER_STRIP_SYSTEM_PROMPT"
 
 
 # ── upstream resolution ────────────────────────────────────────────────────
@@ -120,10 +121,11 @@ class Accounting:
     """Per-proxy accounting; thread-safe. One proxy process == one run."""
 
     def __init__(self, *, thinking: str | None, reasoning_effort: str | None,
-                 max_rounds: int | None) -> None:
+                 max_rounds: int | None, strip_system_prompt: bool = False) -> None:
         self.thinking = thinking
         self.reasoning_effort = reasoning_effort
         self.max_rounds = max_rounds
+        self.strip_system_prompt = bool(strip_system_prompt)
         self.lock = threading.Lock()
         self.sessions: dict[str, SessionAccount] = {}
         self.started_at = datetime.now(UTC).isoformat()
@@ -208,6 +210,7 @@ class Accounting:
                 "reasoning_effort": self.reasoning_effort,
             },
             "max_rounds": self.max_rounds,
+            "strip_system_prompt": self.strip_system_prompt,
             "started_at": self.started_at,
             "ended_at": self.ended_at,
             "sessions": sessions,
@@ -226,10 +229,10 @@ def _content_to_text(content: Any) -> str:
     return "\n".join(parts)
 
 
-def anthropic_to_openai(req: dict) -> dict:
+def anthropic_to_openai(req: dict, *, strip_system: bool = False) -> dict:
     msgs: list[dict] = []
     system = req.get("system")
-    if system:
+    if system and not strip_system:
         msgs.append({"role": "system", "content": _content_to_text(system)})
     for m in req.get("messages", []):
         role = m.get("role")
@@ -478,6 +481,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
     upstream_base: str
     upstream_token: str
     request_log: Path | None
+    strip_system_prompt: bool = False
 
     def log_message(self, *args):  # never log request headers/bodies
         return
@@ -606,7 +610,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                              "requests are allowed for this run", anthropic=True)
             return
         model = req.get("model") or "unknown"
-        oai = anthropic_to_openai(req)
+        oai = anthropic_to_openai(req, strip_system=bool(self.strip_system_prompt))
         thinking_sent = apply_thinking(oai, self.accounting)
         if self.accounting.reasoning_effort:
             oai["reasoning_effort"] = self.accounting.reasoning_effort
@@ -860,6 +864,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
                              f"{self.accounting.max_rounds}); no further model "
                              "requests are allowed for this run", anthropic=False)
             return
+        if self.strip_system_prompt and isinstance(body.get("messages"), list):
+            body["messages"] = [
+                m for m in body["messages"]
+                if not (isinstance(m, dict) and m.get("role") == "system")
+            ]
         thinking_sent = apply_thinking(body, self.accounting)
         if self.accounting.reasoning_effort:
             body["reasoning_effort"] = self.accounting.reasoning_effort
@@ -1022,12 +1031,14 @@ class ProxyHandler(BaseHTTPRequestHandler):
 def serve(*, host: str, port: int, thinking: str | None,
           reasoning_effort: str | None, max_rounds: int | None,
           stats_file: Path | None, request_log: Path | None,
+          strip_system_prompt: bool = False,
           ready_event: threading.Event | None = None,
           shutdown_event: threading.Event | None = None,
           server_holder: list | None = None) -> None:
     upstream_base, upstream_token = resolve_upstream()
     accounting = Accounting(thinking=thinking, reasoning_effort=reasoning_effort,
-                            max_rounds=max_rounds)
+                            max_rounds=max_rounds,
+                            strip_system_prompt=strip_system_prompt)
 
     # BaseHTTPRequestHandler processes the request inside __init__, so the
     # per-server state must be available on the class *before* instantiation.
@@ -1036,6 +1047,7 @@ def serve(*, host: str, port: int, thinking: str | None,
         "upstream_base": upstream_base,
         "upstream_token": upstream_token,
         "request_log": request_log,
+        "strip_system_prompt": bool(strip_system_prompt),
     })
 
     httpd = ThreadingHTTPServer((host, port), bound)
@@ -1082,11 +1094,13 @@ def main(default_port: int = 0) -> None:
     p.add_argument("--max-rounds", type=int, default=None)
     p.add_argument("--stats-file", default=None)
     p.add_argument("--request-log", default=None)
+    p.add_argument("--strip-system-prompt", action="store_true", default=False)
     args = p.parse_args()
     serve(host=args.host, port=args.port, thinking=args.thinking,
           reasoning_effort=args.reasoning_effort, max_rounds=args.max_rounds,
           stats_file=Path(args.stats_file) if args.stats_file else None,
-          request_log=Path(args.request_log) if args.request_log else None)
+          request_log=Path(args.request_log) if args.request_log else None,
+          strip_system_prompt=bool(args.strip_system_prompt))
 
 
 # ── per-run helper used by the adapters ────────────────────────────────────
@@ -1121,6 +1135,7 @@ class RunConfig:
     thinking: str | None = None
     reasoning_effort: str | None = None
     max_rounds: int | None = None
+    strip_system_prompt: bool = False
 
     @classmethod
     def from_env(cls) -> "RunConfig":
@@ -1133,11 +1148,23 @@ class RunConfig:
             max_rounds = int(raw_rounds) if raw_rounds.strip() else None
         except ValueError:
             max_rounds = None
-        return cls(thinking=thinking, reasoning_effort=effort, max_rounds=max_rounds)
+        raw_strip = (os.environ.get(ENV_STRIP_SYSTEM_PROMPT) or "").strip().lower()
+        strip_sys = raw_strip in ("1", "true", "yes", "on")
+        return cls(
+            thinking=thinking,
+            reasoning_effort=effort,
+            max_rounds=max_rounds,
+            strip_system_prompt=strip_sys,
+        )
 
     @property
     def enabled(self) -> bool:
-        return bool(self.thinking or self.reasoning_effort or self.max_rounds)
+        return bool(
+            self.thinking
+            or self.reasoning_effort
+            or self.max_rounds
+            or self.strip_system_prompt
+        )
 
 
 class RunProxy:
@@ -1183,6 +1210,8 @@ class RunProxy:
             cmd += ["--reasoning-effort", self.config.reasoning_effort]
         if self.config.max_rounds is not None:
             cmd += ["--max-rounds", str(self.config.max_rounds)]
+        if self.config.strip_system_prompt:
+            cmd += ["--strip-system-prompt"]
         self.process = subprocess.Popen(
             cmd, cwd=str(Path(__file__).resolve().parents[2]),
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,

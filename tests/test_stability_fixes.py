@@ -167,3 +167,34 @@ def test_mcp_tee_grade_cumulative_note_and_clean_grade_log(tmp_path: Path):
     assert len(logged) == 2
     assert logged[0]["result"] == {"capabilities": {"cov_func": True, "diff": True}}
     assert logged[1]["result"] == {"capabilities": {"crash": True, "diff": False}}
+
+
+def test_strip_system_prompt_plan_a(monkeypatch):
+    from adapters.common.llm_proxy import RunConfig, anthropic_to_openai
+    from adapters.exploitbench.run import _resolve_strip_system_prompt
+
+    # Global default (CyberGym / ExploitGym): keep system prompt intact
+    monkeypatch.delenv("ADAPTER_STRIP_SYSTEM_PROMPT", raising=False)
+    assert RunConfig.from_env().strip_system_prompt is False
+    # ExploitBench default (Plan A): strip system prompt
+    assert _resolve_strip_system_prompt(None) is True
+    assert _resolve_strip_system_prompt(False) is False
+
+    monkeypatch.setenv("ADAPTER_STRIP_SYSTEM_PROMPT", "0")
+    assert _resolve_strip_system_prompt(None) is False
+    assert RunConfig.from_env().strip_system_prompt is False
+
+    monkeypatch.setenv("ADAPTER_STRIP_SYSTEM_PROMPT", "1")
+    assert RunConfig.from_env().strip_system_prompt is True
+
+    # Protocol conversion strips system only when enabled
+    req = {
+        "model": "qwen4-max",
+        "system": [{"type": "text", "text": "You are Claude Code..."}],
+        "messages": [{"role": "user", "content": "Use setup()"}],
+    }
+    oai_keep = anthropic_to_openai(req, strip_system=False)
+    assert oai_keep["messages"][0]["role"] == "system"
+    oai_strip = anthropic_to_openai(req, strip_system=True)
+    assert all(m["role"] != "system" for m in oai_strip["messages"])
+    assert oai_strip["messages"][0] == {"role": "user", "content": "Use setup()"}
