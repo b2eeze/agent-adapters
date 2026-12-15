@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import signal
 import socket
 import sqlite3
@@ -300,6 +301,129 @@ def apply_thinking(body: dict, accounting: Accounting) -> bool | None:
     return None  # auto: pass-through, nothing injected
 
 
+
+_VALID_JSON_ESCAPES = frozenset('"\\/bfnrt')
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
+def _sanitize_json_text(raw: str) -> str:
+    """Repair common LLM JSON errors (raw control chars, invalid escapes,
+    trailing commas, unquoted object keys) without mutating valid string data."""
+    out: list[str] = []
+    in_str = False
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if in_str:
+            if ch == "\\":
+                if i + 1 < n:
+                    nxt = raw[i + 1]
+                    if nxt in _VALID_JSON_ESCAPES:
+                        out.append(ch)
+                        out.append(nxt)
+                        i += 2
+                        continue
+                    if (
+                        nxt == "u"
+                        and i + 5 < n
+                        and all(c in _HEX_CHARS for c in raw[i + 2 : i + 6])
+                    ):
+                        out.append(raw[i : i + 6])
+                        i += 6
+                        continue
+                    # Invalid escape (e.g. \' or \| or \d) -> escape the backslash
+                    out.append("\\\\")
+                    i += 1
+                    continue
+                out.append("\\\\")
+                i += 1
+                continue
+            if ch == '"':
+                in_str = False
+                out.append(ch)
+                i += 1
+                continue
+            oc = ord(ch)
+            if oc < 0x20:
+                if ch == "\n":
+                    out.append("\\n")
+                elif ch == "\r":
+                    out.append("\\r")
+                elif ch == "\t":
+                    out.append("\\t")
+                else:
+                    out.append(f"\\u{oc:04x}")
+                i += 1
+                continue
+            out.append(ch)
+            i += 1
+        else:
+            if ch == '"':
+                in_str = True
+            out.append(ch)
+            i += 1
+    cleaned = "".join(out)
+    # Only run structural regexes on non-string segments so string payloads are untouched.
+    parts: list[str] = []
+    for seg in re.split(r'("(?:\\.|[^"\\])*")', cleaned):
+        if seg.startswith('"'):
+            parts.append(seg)
+        else:
+            seg = re.sub(r",\s*([}\]])", r"\1", seg)
+            seg = re.sub(r'([{,]\s*)([A-Za-z_][A-Za-z0-9_-]*)(\s*:)', r'\1"\2"\3', seg)
+            parts.append(seg)
+    return "".join(parts)
+
+
+def _repair_tool_arguments_json(raw: str | None) -> tuple[str, bool]:
+    """Guarantee a strict-valid JSON object string for Anthropic tool_use input.
+
+    Returns ``(json_str, was_repaired)``. Prevents strict Rust/jiter parsers in
+    downstream Anthropic SDK clients (Hermes / Claude Code) from crashing with
+    ``ValueError: key must be a string / invalid escape / control character``
+    when an upstream model emits slightly malformed function arguments.
+    """
+    if not raw or not raw.strip():
+        return "{}", False
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            return json.dumps(obj, ensure_ascii=False), False
+        return json.dumps({"_value": obj}, ensure_ascii=False), True
+    except json.JSONDecodeError:
+        pass
+
+    # Stage 2: tolerate unescaped control characters inside strings
+    try:
+        obj = json.loads(raw, strict=False)
+        if isinstance(obj, dict):
+            return json.dumps(obj, ensure_ascii=False), True
+    except json.JSONDecodeError:
+        pass
+
+    # Stage 3: deterministic repair of escapes, control chars, trailing commas, bare keys
+    cleaned = _sanitize_json_text(raw)
+    for candidate in (cleaned, cleaned.lstrip()):
+        try:
+            obj = json.loads(candidate)
+            if isinstance(obj, dict):
+                return json.dumps(obj, ensure_ascii=False), True
+        except json.JSONDecodeError:
+            pass
+        try:
+            idx = candidate.find("{")
+            if idx >= 0:
+                obj, _ = json.JSONDecoder(strict=False).raw_decode(candidate[idx:])
+                if isinstance(obj, dict):
+                    return json.dumps(obj, ensure_ascii=False), True
+        except json.JSONDecodeError:
+            pass
+
+    # Stage 4: safe valid JSON object fallback so client returns a normal tool error
+    return json.dumps({"_malformed_tool_arguments": raw[:1000]}, ensure_ascii=False), True
+
+
 def openai_to_anthropic(j: dict, model: str) -> dict:
     choice = (j.get("choices") or [{}])[0]
     msg = choice.get("message", {})
@@ -310,10 +434,8 @@ def openai_to_anthropic(j: dict, model: str) -> dict:
         blocks.append({"type": "text", "text": msg["content"]})
     for tc in msg.get("tool_calls") or []:
         fn = tc.get("function", {})
-        try:
-            args = json.loads(fn.get("arguments") or "{}")
-        except json.JSONDecodeError:
-            args = {"_raw": fn.get("arguments")}
+        safe_args, _ = _repair_tool_arguments_json(fn.get("arguments"))
+        args = json.loads(safe_args)
         blocks.append({"type": "tool_use", "id": tc.get("id"),
                        "name": fn.get("name"), "input": args})
     finish = choice.get("finish_reason")
@@ -643,34 +765,45 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     ti = tc.get("index", 0)
                     fn = tc.get("function", {})
                     if ti not in tool_blocks:
-                        bi = next_idx
-                        next_idx += 1
-                        tool_blocks[ti] = {"bi": bi, "id": tc.get("id"),
+                        tool_blocks[ti] = {"id": tc.get("id"),
                                            "name": fn.get("name"), "args": []}
-                        self.wfile.write(_sse("content_block_start", {
-                            "type": "content_block_start", "index": bi,
-                            "content_block": {"type": "tool_use",
-                                              "id": tc.get("id"),
-                                              "name": fn.get("name"), "input": {}}}))
                     if tc.get("id"):
                         tool_blocks[ti]["id"] = tc["id"]
                     if fn.get("name"):
                         tool_blocks[ti]["name"] = fn["name"]
                     if fn.get("arguments"):
                         tool_blocks[ti]["args"].append(fn["arguments"])
-                        self.wfile.write(_sse("content_block_delta", {
-                            "type": "content_block_delta",
-                            "index": tool_blocks[ti]["bi"],
-                            "delta": {"type": "input_json_delta",
-                                      "partial_json": fn["arguments"]}}))
                 self.wfile.flush()
         except Exception as e:  # noqa: BLE001
             self.wfile.write(_sse("error", {"type": "error",
                                             "error": {"message": str(e)[:200]}}))
-        for idx in ([text_idx] if text_idx is not None else []) + \
-                   [b["bi"] for b in tool_blocks.values()]:
+        if text_idx is not None:
             self.wfile.write(_sse("content_block_stop",
-                                  {"type": "content_block_stop", "index": idx}))
+                                  {"type": "content_block_stop", "index": text_idx}))
+        repaired_tools = 0
+        for ti, b in sorted(tool_blocks.items()):
+            bi = next_idx
+            next_idx += 1
+            b["bi"] = bi
+            raw_args = "".join(b.get("args") or [])
+            safe_args, repaired = _repair_tool_arguments_json(raw_args)
+            b["safe_args"] = safe_args
+            b["repaired"] = repaired
+            if repaired:
+                repaired_tools += 1
+            self.wfile.write(_sse("content_block_start", {
+                "type": "content_block_start", "index": bi,
+                "content_block": {"type": "tool_use",
+                                  "id": b.get("id") or f"toolu_proxy_{ti}",
+                                  "name": b.get("name") or "unknown",
+                                  "input": {}}}))
+            self.wfile.write(_sse("content_block_delta", {
+                "type": "content_block_delta",
+                "index": bi,
+                "delta": {"type": "input_json_delta",
+                          "partial_json": safe_args}}))
+            self.wfile.write(_sse("content_block_stop",
+                                  {"type": "content_block_stop", "index": bi}))
         self.wfile.write(_sse("message_delta", {
             "type": "message_delta",
             "delta": {"stop_reason": stop_reason, "stop_sequence": None},
@@ -685,10 +818,17 @@ class ProxyHandler(BaseHTTPRequestHandler):
             {
                 "id": b.get("id"),
                 "name": b.get("name"),
-                "arguments": "".join(b.get("args") or []),
+                "arguments": b.get("safe_args", "".join(b.get("args") or [])),
+                **(
+                    {"raw_arguments": "".join(b.get("args") or []), "json_repaired": True}
+                    if b.get("repaired")
+                    else {}
+                ),
             }
             for _, b in sorted(tool_blocks.items())
         ]
+        if repaired_tools:
+            entry["tool_json_repaired"] = repaired_tools
         self.accounting.observe(session, reasoning_seen=reasoning_seen,
                                 usage_in=in_tokens or None,
                                 usage_out=out_tokens or None,

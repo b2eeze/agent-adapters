@@ -114,6 +114,9 @@ def proxy_env(
         "DISABLE_AUTOUPDATER": "1",
         "API_TIMEOUT_MS": "3000000",
         "CLAUDE_CODE_MAX_RETRIES": "10",
+        "CLAUDE_CODE_MAX_OUTPUT_TOKENS": os.environ.get("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "65536"),
+        "MAX_MCP_OUTPUT_TOKENS": os.environ.get("MAX_MCP_OUTPUT_TOKENS", "10000"),
+        "BASH_MAX_OUTPUT_LENGTH": os.environ.get("BASH_MAX_OUTPUT_LENGTH", "16000"),
     }
     return env
 

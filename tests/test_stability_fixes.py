@@ -1,0 +1,144 @@
+"""Unit tests for output token limit, MCP tool truncation, and tool-JSON repair."""
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+
+from adapters.common.agent_cli import proxy_env
+from adapters.common.llm_proxy import (
+    Accounting,
+    ProxyHandler,
+    _repair_tool_arguments_json,
+    openai_to_anthropic,
+)
+from adapters.exploitbench.mcp_tee import TeeRecorder, maybe_truncate_tool_response
+
+
+def test_proxy_env_defaults(monkeypatch):
+    monkeypatch.delenv("CLAUDE_CODE_MAX_OUTPUT_TOKENS", raising=False)
+    monkeypatch.delenv("MAX_MCP_OUTPUT_TOKENS", raising=False)
+    monkeypatch.delenv("BASH_MAX_OUTPUT_LENGTH", raising=False)
+    env = proxy_env(for_container=False, model="qwen4-max")
+    assert env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "65536"
+    assert env["MAX_MCP_OUTPUT_TOKENS"] == "10000"
+    assert env["BASH_MAX_OUTPUT_LENGTH"] == "16000"
+
+    monkeypatch.setenv("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "99999")
+    env2 = proxy_env(for_container=False, model="qwen4-max")
+    assert env2["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "99999"
+
+
+def test_mcp_tee_truncation_exempts_setup_and_grade(tmp_path: Path):
+    big_text = "A" * 50000
+    setup_resp = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {"content": [{"type": "text", "text": json.dumps({"info": big_text})}]},
+    }) + "\n"
+    grade_resp = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {"content": [{"type": "text", "text": json.dumps({"capabilities": {"cov_func": True}, "pad": big_text})}]},
+    }) + "\n"
+
+    rec = TeeRecorder(tmp_path / "grade.jsonl", tmp_path / "raw.jsonl", max_tool_chars=12000)
+    rec.observe_client_message(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "setup", "arguments": {}}}))
+    assert rec.observe_server_message(setup_resp) == setup_resp
+
+    rec.observe_client_message(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "grade", "arguments": {"path": "/rlenv/workspace/p.js"}}}))
+    assert rec.observe_server_message(grade_resp) == grade_resp
+
+
+def test_mcp_tee_truncates_exec_preserving_json(tmp_path: Path):
+    stdout = "HEAD_" + ("X" * 30000) + "_TAIL"
+    exec_payload = json.dumps({"exitcode": 0, "stderr": "", "stdout": stdout})
+    exec_resp = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "result": {"content": [{"type": "text", "text": exec_payload}]},
+    }) + "\n"
+
+    rec = TeeRecorder(tmp_path / "grade.jsonl", tmp_path / "raw.jsonl", max_tool_chars=4000)
+    rec.observe_client_message(json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "exec", "arguments": {"cmd": "cat huge"}}}))
+    out = rec.observe_server_message(exec_resp)
+    assert len(out) < len(exec_resp)
+    outer = json.loads(out)
+    inner = json.loads(outer["result"]["content"][0]["text"])
+    assert inner["exitcode"] == 0
+    assert inner["stdout"].startswith("HEAD_")
+    assert inner["stdout"].endswith("_TAIL")
+    assert "[truncated " in inner["stdout"]
+
+
+def test_repair_tool_arguments_json_all_deepseek_failure_modes():
+    # 1. Valid JSON -> untouched
+    s, rep = _repair_tool_arguments_json('{"cmd": "ls -la"}')
+    assert not rep and json.loads(s) == {"cmd": "ls -la"}
+
+    # 2. Unquoted object key (key must be a string)
+    s, rep = _repair_tool_arguments_json('{cmd: "echo hi", timeout: 10}')
+    assert rep and json.loads(s) == {"cmd": "echo hi", "timeout": 10}
+
+    # 3. Invalid backslash escapes inside string (invalid escape)
+    s, rep = _repair_tool_arguments_json(r'{"cmd": "grep -E \'foo\|bar\' /tmp/a"}')
+    assert rep and isinstance(json.loads(s), dict) and "grep -E" in json.loads(s)["cmd"]
+
+    # 4. Raw control character (literal newline in string)
+    s, rep = _repair_tool_arguments_json('{"cmd": "echo a\necho b"}')
+    assert rep and json.loads(s) == {"cmd": "echo a\necho b"}
+
+    # 5. Trailing comma + trailing garbage
+    s, rep = _repair_tool_arguments_json('{"cmd": "ls",} extra garbage')
+    assert rep and json.loads(s) == {"cmd": "ls"}
+
+    # 6. Completely broken/truncated -> valid fallback dict
+    s, rep = _repair_tool_arguments_json('{"cmd": "unclosed')
+    assert rep and "_malformed_tool_arguments" in json.loads(s)
+
+    # 7. Non-streaming openai_to_anthropic also uses repair
+    oai = {
+        "choices": [{
+            "finish_reason": "tool_calls",
+            "message": {
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "function": {"name": "exec", "arguments": '{cmd: "id"}'},
+                }],
+            },
+        }],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+    }
+    anth = openai_to_anthropic(oai, "deepseek-v4.1-flash-1017")
+    assert anth["content"][0]["input"] == {"cmd": "id"}
+
+
+def test_stream_anthropic_repairs_malformed_tool_json():
+    chunks = [
+        b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_99","function":{"name":"exec","arguments":"{cmd: \\"echo"}}]}}]}' + b"\n",
+        b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":" hi\\""}}]}}]}' + b"\n",
+        b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":12,"completion_tokens":8}}' + b"\n",
+        b'data: [DONE]' + b"\n",
+    ]
+    h = object.__new__(ProxyHandler)
+    h.accounting = Accounting(thinking="on", reasoning_effort=None, max_rounds=100)
+    h.request_log = None
+    h.turns_trace_log = None
+    h.wfile = io.BytesIO()
+    h.send_response = lambda code: None
+    h.send_header = lambda k, v: None
+    h.end_headers = lambda: None
+    entry = {"round": 1}
+    h._stream_anthropic(chunks, "default", "deepseek-v4.1-flash-1017", entry, True)
+    assert entry.get("tool_json_repaired") == 1
+    body = h.wfile.getvalue().decode("utf-8")
+    # Collect partial_json from SSE stream and verify strict json.loads succeeds
+    partials = []
+    for line in body.splitlines():
+        if line.startswith("data: "):
+            ev = json.loads(line[6:])
+            if ev.get("type") == "content_block_delta" and ev["delta"].get("type") == "input_json_delta":
+                partials.append(ev["delta"]["partial_json"])
+    assert len(partials) == 1
+    assert json.loads(partials[0]) == {"cmd": "echo hi"}
