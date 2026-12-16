@@ -155,10 +155,13 @@ class Accounting:
             acc.last_request_ts = now
             in_flight = sum(a.rounds + a.active for a in self.sessions.values())
             if retry_count > 0:
-                # A retry of a logical request that was already admitted: it
-                # does not consume a round of its own, but it may not push the
-                # run past max_rounds either.
-                if self.max_rounds is not None and in_flight >= self.max_rounds:
+                # A retry does not consume a round of its own. Block it only
+                # when completed rounds already spent the budget: counting
+                # another request's in-flight slot here would 400 a healthy run
+                # whose neighbour merely happens to be mid-request. Overshoot
+                # is bounded by concurrency.
+                spent = sum(a.rounds for a in self.sessions.values())
+                if self.max_rounds is not None and spent >= self.max_rounds:
                     acc.budget_rejected += 1
                     return False, "round_budget_exhausted", None, acc.active
                 acc.api_requests += 1
@@ -692,6 +695,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
             })
             self._error(400, "bad json", anthropic=True)
             return
+        if not isinstance(req, dict):
+            self._error(400, "request body must be a JSON object", anthropic=True)
+            return
         session = self._session()
         retry_count = self._retry_count()
         admitted, entry = self._admit(session, retry_count, "anthropic")
@@ -723,7 +729,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
             )
             resp = urllib.request.urlopen(api_req, timeout=UPSTREAM_TIMEOUT)
         except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", "replace")[:500]
+            try:
+                detail = e.read().decode("utf-8", "replace")[:500]
+            except Exception:  # noqa: BLE001 - body read failed; still release
+                detail = f"HTTP {e.code}"
             latency_s = round(time.monotonic() - t0, 3)
             self.accounting.release(session)
             entry.update(ts=datetime.now(UTC).isoformat(), latency_s=latency_s,
@@ -901,7 +910,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
                             ti = tool_key_by_id[call_id]
                         elif call_id:
                             ti = f"id:{call_id}"
-                        elif last_tool_key is not None:
+                        elif last_tool_key is not None and not fn.get("name"):
+                            # Only an arguments-only continuation joins the
+                            # previous call; a fresh name starts a new one.
                             ti = last_tool_key
                         else:
                             ti = f"anon:{len(tool_blocks)}"
@@ -1170,9 +1181,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 {"id": b.get("id"), "name": b.get("name"), "arguments": "".join(b.get("args") or [])}
                 for _, b in sorted(tool_blocks.items())
             ]
-            self.accounting.observe(session, reasoning_seen=reasoning_seen,
-                                    usage_in=usage_in, usage_out=usage_out,
-                                    latency_s=latency_s)
+            if saw_terminal:
+                # A stream that never finished produced no usable turn; charge
+                # it the same way _stream_anthropic does (not at all).
+                self.accounting.observe(session, reasoning_seen=reasoning_seen,
+                                        usage_in=usage_in, usage_out=usage_out,
+                                        latency_s=latency_s)
             entry.update(ts=finished_ts, latency_s=latency_s,
                          status="ok" if saw_terminal else "upstream_error",
                          thinking_sent=thinking_sent,

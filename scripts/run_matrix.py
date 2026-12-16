@@ -497,7 +497,7 @@ def _run_one(entry: dict, effective_aslr: str, args: argparse.Namespace) -> dict
     result_path = out_dir / "result.json"
     store_dir = Path(args.store_dir) if args.store_dir else None
     skip, existing = _should_skip(result_path, resume=args.resume, retry_infra=args.retry_infra)
-    if (not skip and args.resume and result_path.is_file()
+    if (not skip and args.resume
             and _read_attempts(out_dir) >= args.max_resume_retries + 1):
         # A permanently broken run must not be retried forever: --retry-infra
         # now re-runs infra/scoring failures, so without a cap every resume
