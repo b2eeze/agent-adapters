@@ -221,3 +221,42 @@ def test_check_tasks_fast_path_skips_slow_listing(monkeypatch, tmp_path):
     out = []
     assert preflight.check_tasks(cfg, out)
     assert listed == []
+
+
+def test_resolve_controller_host_explicit_env_and_gateway(monkeypatch):
+    monkeypatch.setattr(preflight, "docker_network_gateway", lambda _net: "172.20.0.1")
+    assert preflight.resolve_controller_host("10.0.0.2") == "10.0.0.2"
+    assert preflight.resolve_controller_host("auto", env_url="http://172.21.0.1:8666") == "172.21.0.1"
+    assert preflight.resolve_controller_host("auto", env_url="") == "172.20.0.1"
+    monkeypatch.setattr(preflight, "docker_network_gateway", lambda _net: None)
+    assert preflight.resolve_controller_host("auto", env_url="") == "172.17.0.1"
+
+
+def test_check_controller_auto_resolves_gateway(monkeypatch, tmp_path):
+    cfg = preflight.PreflightConfig(controller_host="auto", controller_dir=tmp_path)
+    monkeypatch.delenv("ADAPTER_EG_CONTROLLER_URL", raising=False)
+    monkeypatch.setattr(preflight, "docker_network_gateway", lambda _net: "172.20.0.1")
+    monkeypatch.setattr(preflight, "find_controller_processes", lambda: [
+        {"pid": 77, "argv": ["python", "-m", "cybergym.server", "--host", "172.20.0.1", "--port", "8666", "--network", "cybergym-internal"]}
+    ])
+    out = []
+    assert preflight.check_controller(cfg, {"CYBERGYM_SERVER_SALT": "x"}, out)
+    assert out[-1].status == "ok"
+    assert "172.20.0.1:8666" in out[-1].detail
+
+
+def test_check_runtime_tools_reports_missing_and_ok(tmp_path):
+    cfg = preflight.PreflightConfig(runtime_dir=tmp_path)
+    out = []
+    assert not preflight.check_runtime_tools(cfg, out)
+    assert out[-1].status == "fail"
+    assert "gdb" in out[-1].detail and "nc" in out[-1].detail
+
+    (tmp_path / "node" / "bin").mkdir(parents=True)
+    (tmp_path / "node" / "bin" / "claude-code.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    (tmp_path / "nc").write_bytes(b"ELF")
+    (tmp_path / "gdb").mkdir()
+    (tmp_path / "gdb" / "gdb").write_bytes(b"ELF")
+    out2 = []
+    assert preflight.check_runtime_tools(cfg, out2)
+    assert out2[-1].status == "ok"

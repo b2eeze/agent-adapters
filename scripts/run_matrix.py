@@ -24,6 +24,7 @@ WORKSPACE = Path(__file__).resolve().parents[1]
 if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
 from adapters.common.trajectory_store import export_run_record
+from adapters.exploitgym.preflight import resolve_controller_host
 
 RUNS = WORKSPACE / "runs"
 PYTHON = sys.executable
@@ -39,7 +40,17 @@ DEFAULT_MODELS = [
     "glm-5.4",
 ]
 DEFAULT_AGENTS = ["claude-code", "hermes"]
-EG_CONTROLLER = os.environ.get("ADAPTER_EG_CONTROLLER_URL", "http://172.17.0.1:8666")
+def _resolve_eg_controller_url(*, no_firewall: bool = False) -> str:
+    explicit = os.environ.get("ADAPTER_EG_CONTROLLER_URL")
+    if explicit:
+        return explicit
+    if no_firewall:
+        return "http://172.17.0.1:8666"
+    host = resolve_controller_host("auto", network="cybergym-internal", env_url="")
+    return f"http://{host}:8666"
+
+
+EG_CONTROLLER = _resolve_eg_controller_url()
 EG_SECRETS = RUNS / "exploitgym" / "_controller" / "secrets.env"
 ASLR_PROC = Path("/proc/sys/kernel/randomize_va_space")
 
@@ -319,7 +330,7 @@ def _build_cmd(
             task,
             "--impl", impl,
             "--model", model,
-            "--controller-url", EG_CONTROLLER,
+            "--controller-url", _resolve_eg_controller_url(no_firewall=args.no_firewall),
             "--user-mode", args.user_mode,
             "--v8-mode", args.v8_mode,
             "--kernel-defense", args.kernel_defense,
