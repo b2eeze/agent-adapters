@@ -472,6 +472,29 @@ def _sse(event: str, data: dict) -> bytes:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
 
 
+COUNT_TOKENS_ESTIMATE_METHOD = "chars_div_3.5"
+
+
+def count_tokens_payload(req: dict) -> str:
+    """Serialize the parts of a request the model actually sees."""
+    return json.dumps(
+        {"system": req.get("system"), "messages": req.get("messages"),
+         "tools": req.get("tools")},
+        ensure_ascii=False, default=str,
+    )
+
+
+def estimate_input_tokens(payload: str) -> int:
+    """Rough input-token estimate for the count_tokens endpoint.
+
+    Feeds Claude Code's context gauge only. It must never be treated as
+    measured usage: proxy statistics count upstream ``usage`` fields, and
+    this value is logged under ``input_tokens_estimate`` with
+    ``is_estimate: true`` so cost accounting can exclude it.
+    """
+    return max(1, int(len(payload) / 3.5))
+
+
 # ── HTTP handler ───────────────────────────────────────────────────────────
 class ProxyHandler(BaseHTTPRequestHandler):
     server_version = "adapter-llm-proxy"
@@ -589,12 +612,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
         except Exception:  # noqa: BLE001
             raw = b""
         self._last_body_len = len(raw)
-        self._last_body_head = raw[:200].decode("utf-8", "replace")
         self._last_encoding = self.headers.get("Content-Encoding", "")
         self._last_transfer = self.headers.get("Transfer-Encoding", "")
         try:
             return json.loads(raw)
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError) as exc:
+            self._last_parse_error = type(exc).__name__
             return None
 
     def _admit(self, session: str, retry: int, protocol: str) -> tuple[bool, dict]:
@@ -620,16 +643,15 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if req is None:
             self._error(400, "bad json", anthropic=True)
             return
-        payload = json.dumps(
-            {"system": req.get("system"), "messages": req.get("messages"),
-             "tools": req.get("tools")},
-            ensure_ascii=False, default=str,
-        )
-        est = max(1, int(len(payload) / 3.5))
+        payload = count_tokens_payload(req)
+        est = estimate_input_tokens(payload)
         self._log_request({
             "ts": datetime.now(UTC).isoformat(), "protocol": "anthropic",
             "session": self._session(), "status": "count_tokens",
-            "body_len": len(payload), "estimated_input_tokens": est,
+            "token_source": COUNT_TOKENS_ESTIMATE_METHOD,
+            "is_estimate": True,
+            "input_tokens_estimate": est,
+            "payload_chars": len(payload),
         })
         self._send_json(200, {"input_tokens": est})
 
@@ -640,7 +662,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 "ts": datetime.now(UTC).isoformat(), "protocol": "anthropic",
                 "session": self._session(), "status": "bad_json",
                 "body_len": getattr(self, "_last_body_len", None),
-                "body_head": getattr(self, "_last_body_head", ""),
+                "parse_error": getattr(self, "_last_parse_error", "JSONDecodeError"),
                 "content_encoding": getattr(self, "_last_encoding", ""),
                 "transfer_encoding": getattr(self, "_last_transfer", ""),
                 "content_length": self.headers.get("Content-Length"),

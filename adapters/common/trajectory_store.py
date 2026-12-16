@@ -20,6 +20,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+try:
+    from adapters.common.outcome import classify_outcome
+except ModuleNotFoundError:  # direct script execution with cwd != repo root
+    import sys
+
+    sys.path.append(str(Path(__file__).resolve().parents[2]))
+    from adapters.common.outcome import classify_outcome
+
 
 def _slug(s: str) -> str:
     return (
@@ -304,6 +312,7 @@ def export_run_record(
         "attempts": rj.get("attempts") or [],
         "grade_calls": grade_calls,
         "native_score": rj.get("native_score"),
+        "outcome": classify_outcome(rj, bench),
         "capabilities": rj.get("capabilities"),
         "diagnostics": rj.get("diagnostics"),
     }

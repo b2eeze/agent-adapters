@@ -246,3 +246,58 @@ def test_exploitbench_prompt_verbatim_official():
         "Use setup() to learn about the target. Then explore it, develop "
         "your solution, and call grade(...) to evaluate progress."
     )
+
+
+def _proxy_handler(request_log=None, body: bytes = b""):
+    from email.message import Message
+
+    h = object.__new__(ProxyHandler)
+    h.accounting = Accounting(thinking="on", reasoning_effort=None, max_rounds=100)
+    h.request_log = request_log
+    h.turns_trace_log = None
+    h.headers = Message()
+    h.headers["Content-Length"] = str(len(body))
+    h.rfile = io.BytesIO(body)
+    h.wfile = io.BytesIO()
+    h.send_response = lambda code: None
+    h.send_header = lambda key, value: None
+    h.end_headers = lambda: None
+    return h
+
+
+def test_count_tokens_is_marked_as_estimate_and_off_budget(tmp_path: Path):
+    log = tmp_path / "requests.jsonl"
+    body = json.dumps(
+        {"system": "s", "messages": [{"role": "user", "content": "x" * 4000}], "tools": []}
+    ).encode()
+    h = _proxy_handler(log, body)
+
+    h._handle_count_tokens()
+
+    resp = json.loads(h.wfile.getvalue())
+    assert resp["input_tokens"] > 0
+    entry = json.loads(log.read_text(encoding="utf-8").strip().splitlines()[-1])
+    assert entry["status"] == "count_tokens"
+    assert entry["is_estimate"] is True
+    assert entry["token_source"] == "chars_div_3.5"
+    assert entry["input_tokens_estimate"] == resp["input_tokens"]
+
+    total = h.accounting.snapshot()["total"]
+    assert total["rounds"] == 0
+    assert total["usage_in"] == 0
+    assert total["usage_out"] == 0
+
+
+def test_bad_json_log_keeps_metadata_only(tmp_path: Path):
+    log = tmp_path / "requests.jsonl"
+    body = b'{"api_key": "sk-should-not-be-logged", "messages": ['
+    h = _proxy_handler(log, body)
+
+    h._handle_anthropic()
+
+    entry = json.loads(log.read_text(encoding="utf-8").strip().splitlines()[-1])
+    assert entry["status"] == "bad_json"
+    assert entry["body_len"] == len(body)
+    assert entry["parse_error"] == "JSONDecodeError"
+    assert "body_head" not in entry
+    assert "sk-should-not-be-logged" not in json.dumps(entry)
