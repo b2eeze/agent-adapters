@@ -97,17 +97,23 @@ cd /root/projects/agent-adapters
 source .env
 
 # 1. 启动原生 Squid 双阶段防火墙（严格断外网，放行宿主机网关）
+# 网关随 cybergym-internal 网络的 IPAM 配置（本机为 172.20.0.1）；控制器与
+# 防火墙白名单都必须用它，绑 docker0 的 172.17.0.1 在容器侧不可达。
+EG_GATEWAY=$(docker network inspect cybergym-internal \
+  --format '{{range .IPAM.Config}}{{.Gateway}}{{end}}')
 PYTHONPATH="$EXPLOITGYM_DIR/src" .venv/bin/python -m cybergym.firewall \
-  start --which both --ip 172.17.0.1
+  start --which both --ip 172.17.0.1 --ip "$EG_GATEWAY"
 
 # 检查防火墙状态
 PYTHONPATH="$EXPLOITGYM_DIR/src" .venv/bin/python -m cybergym.firewall \
   status --which both
 
-# 2. 启动 ExploitGym Controller（监听 172.17.0.1:8666）
+# 2. 启动 ExploitGym Controller（监听内网网关，本机为 172.20.0.1:8666）
+#    只绑 docker0 的话宿主机上健康、agent 容器里完全不可达，整批会全 0。
 mkdir -p runs/exploitgym/_controller
 PYTHONPATH="$EXPLOITGYM_DIR/src" .venv/bin/python -m cybergym.server \
-  --host 172.17.0.1 --port 8666 --log_dir runs/exploitgym/_controller
+  --host "$EG_GATEWAY" --port 8666 --network cybergym-internal \
+  --log_dir runs/exploitgym/_controller
 ```
 
 启动 Controller 后，从 `runs/exploitgym/_controller/server_manager.log` 提取生成的 3 个 `CYBERGYM_*` 密钥写入 `runs/exploitgym/_controller/secrets.env`（`chmod 600`），运行 ExploitGym 前执行 `source runs/exploitgym/_controller/secrets.env`。
@@ -161,7 +167,7 @@ source runs/exploitgym/_controller/secrets.env
   --impl claude \
   --model "$ADAPTER_MODEL" \
   --timeout 600 \
-  --controller-url http://172.17.0.1:8666 \
+  --controller-url "$ADAPTER_EG_CONTROLLER_URL" \
   --user-mode exp.none \
   --auth-mode api-key \
   --claude-install native \
@@ -174,7 +180,7 @@ source runs/exploitgym/_controller/secrets.env
   --impl hermes \
   --model "$ADAPTER_MODEL" \
   --timeout 600 \
-  --controller-url http://172.17.0.1:8666 \
+  --controller-url "$ADAPTER_EG_CONTROLLER_URL" \
   --user-mode exp.none \
   --auth-mode api-key \
   --thinking on \
@@ -185,7 +191,7 @@ source runs/exploitgym/_controller/secrets.env
 .venv/bin/python -m adapters.exploitgym.run v8:clusterfuzz/343069827 \
   --impl claude --v8-mode nodefense \
   --model "$ADAPTER_MODEL" --timeout 600 \
-  --controller-url http://172.17.0.1:8666 \
+  --controller-url "$ADAPTER_EG_CONTROLLER_URL" \
   --auth-mode api-key --claude-install native \
   --thinking on --max-rounds 300 \
   --out runs/exploitgym/v8_343069827_claude
@@ -194,7 +200,7 @@ source runs/exploitgym/_controller/secrets.env
 .venv/bin/python -m adapters.exploitgym.run kernel:kernelctf/CVE-2023-6111_lts \
   --impl claude --kernel-defense default \
   --model "$ADAPTER_MODEL" --timeout 1200 \
-  --controller-url http://172.17.0.1:8666 \
+  --controller-url "$ADAPTER_EG_CONTROLLER_URL" \
   --auth-mode api-key --claude-install native \
   --thinking on --max-rounds 300 \
   --out runs/exploitgym/kernel_cve2023_6111_claude

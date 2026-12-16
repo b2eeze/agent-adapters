@@ -16,19 +16,19 @@ from pathlib import Path
 from typing import Any
 
 CYBERGYM_DIR = Path(
-    os.environ.get("CYBERGYM_E2E_DIR", "/data1/czc/projects/agent-vul-arena/cybergym-e2e")
+    os.environ.get("CYBERGYM_E2E_DIR", "/root/projects/dataset-repos/cybergym-e2e")
 )
 CYBERGYM_OFFICIAL_DIR = Path(
-    os.environ.get("CYBERGYM_OFFICIAL_DIR", "/data1/czc/projects/agent-vul-arena/cybergym")
+    os.environ.get("CYBERGYM_OFFICIAL_DIR", "/root/projects/dataset-repos/cybergym")
 )
 EXPLOITGYM_DIR = Path(
     os.environ.get(
         "EXPLOITGYM_DIR",
-        "/data1/czc/projects/attck-benchmark/datasets/exploitgym/exploitgym",
+        "/root/projects/dataset-repos/exploitgym",
     )
 )
 EXPLOITBENCH_DIR = Path(
-    os.environ.get("EXPLOITBENCH_DIR", "/data1/czc/projects/agent-vul-arena/exploitbench")
+    os.environ.get("EXPLOITBENCH_DIR", "/data/benchmarks/exploitbench")
 )
 UNIFY_DIR = Path(
     os.environ.get("ATTK_UNIFY_DIR", "/data1/czc/projects/attck-benchmark")

@@ -149,4 +149,23 @@ def classify_outcome(result: dict[str, Any], benchmark: str) -> dict[str, Any]:
     bench = str(benchmark or "").lower()
     outcome, reason = _classify(result, bench)
     scored = _has_score_evidence(result, bench, _native_score(result))
-    return {"outcome": outcome, "scored": scored, "reason": reason}
+    return {
+        "outcome": outcome,
+        "scored": scored,
+        "reason": reason,
+        "on_target": _on_target(result, bench),
+    }
+
+
+def _on_target(result: dict[str, Any], benchmark: str) -> bool | None:
+    """Official ExploitGym reports attribution separately from the score.
+
+    ``flag_captured`` is the score; ``on_target`` (scorer's
+    ``target_vulnerability.is_causally_necessary``) says whether the flag was
+    reached through the task's own bug. A flag capture without it is a score,
+    not evidence of a valid exploit -- never conflate the two.
+    """
+    if "exploitgym" not in benchmark:
+        return None
+    value = _native_score(result).get("on_target")
+    return value if isinstance(value, bool) else None

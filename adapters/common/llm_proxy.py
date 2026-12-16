@@ -50,7 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-CC_DB = os.environ.get("ADAPTER_CC_SWITCH_DB", "/data1/czc/.cc-switch/cc-switch.db")
+CC_DB = os.environ.get("ADAPTER_CC_SWITCH_DB", "/root/.cc-switch/cc-switch.db")
 UPSTREAM_TIMEOUT = float(os.environ.get("ADAPTER_PROXY_UPSTREAM_TIMEOUT", "300"))
 
 PER_RUN_LOG_DIR = "llm_proxy"

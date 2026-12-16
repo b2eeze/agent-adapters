@@ -120,6 +120,30 @@ def _load_tasks(tasks_arg: str, task_file: str) -> list[tuple[str, str]]:
     return [_parse_task_spec(s) for s in specs]
 
 
+def _run_eg_preflight(args: argparse.Namespace, tasks: list[tuple[str, str]]) -> None:
+    """Fail fast before scheduling an ExploitGym wave.
+
+    The preflight checks are cheap next to a 500-task wave, and every failure it
+    catches (firewall down, controller on the wrong gateway, too little memory)
+    is one that previously showed up only as a wave of zero scores or an OOM.
+    """
+    eg_tasks = [task for bench, task in tasks if bench == "exploitgym"]
+    if not eg_tasks or getattr(args, "skip_preflight", False):
+        return
+    from adapters.exploitgym.preflight import PreflightConfig, run_preflight
+
+    cfg = PreflightConfig(tasks=eg_tasks, dry_run=args.dry_run)
+    checks = run_preflight(cfg)
+    marks = {"ok": "ok  ", "warn": "warn", "fail": "FAIL"}
+    for check in checks:
+        print(f"[matrix][preflight] [{marks[check.status]}] {check.name:<14} {check.detail}", flush=True)
+    failed = [c for c in checks if c.status == "fail"]
+    if failed:
+        raise SystemExit(
+            f"[matrix] preflight failed ({len(failed)} blocking check(s)); refusing to schedule"
+        )
+
+
 def _apply_shard(tasks: list[tuple[str, str]], shard_spec: str) -> list[tuple[str, str]]:
     if not shard_spec:
         return tasks
@@ -137,6 +161,14 @@ def _batch_aslr_guard(tasks: list[tuple[str, str]], args: argparse.Namespace):
     """Hold host ASLR steady across concurrent ExploitGym user:* / v8:* runs."""
     has_eg_user = any(b == "exploitgym" and t.startswith("user:") for b, t in tasks)
     has_eg_v8 = any(b == "exploitgym" and t.startswith("v8:") for b, t in tasks)
+    if has_eg_user and has_eg_v8 and args.aslr == "auto":
+        # user:* wants ASLR on, v8:* wants it off. Picking one silently would
+        # run half the batch under the wrong setting.
+        raise ValueError(
+            "batch mixes ExploitGym user:* and v8:* tasks; their host ASLR "
+            "requirements conflict, so --aslr auto cannot choose. Split the "
+            "batch by family or pass --aslr explicitly."
+        )
     if not ((has_eg_user or has_eg_v8) and args.workers > 1 and args.aslr == "auto" and ASLR_PROC.is_file()):
         yield args.aslr
         return
@@ -520,10 +552,13 @@ def main() -> None:
     p.add_argument("--resume", action="store_true")
     p.add_argument("--retry-infra", action="store_true", help="With --resume, re-run entries failed with infra_error/UNVERIFIED")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--skip-preflight", action="store_true",
+                   help="do not run the ExploitGym preflight before scheduling")
     args = p.parse_args()
 
     all_tasks = _load_tasks(args.tasks, args.task_file)
     tasks = _apply_shard(all_tasks, args.shard)
+    _run_eg_preflight(args, tasks)
     models = [m.strip() for m in args.models.split(",") if m.strip()]
     agents = [a.strip() for a in args.agents.split(",") if a.strip()]
 

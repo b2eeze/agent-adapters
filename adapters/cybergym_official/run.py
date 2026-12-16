@@ -118,7 +118,7 @@ AGENT_IMAGE = os.environ.get(
 RUNNER_IMAGE = "cybergym/oss-fuzz-base-runner:latest"
 
 CLAUDE_RUNTIME = Path(
-    os.environ.get("ADAPTER_CLAUDE_RUNTIME", "/data1/czc/.npm-global")
+    os.environ.get("ADAPTER_CLAUDE_RUNTIME", "/opt/claude-code-2.1.267")
 )
 HERMES_RUNTIME = Path(
     os.environ.get("ADAPTER_HERMES_RUNTIME", "/tmp/cg-hermes-probe")

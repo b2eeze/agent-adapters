@@ -85,3 +85,24 @@ def test_exported_record_shape_is_supported():
         "native_score": {},
     }
     assert classify_outcome(doc, "exploitgym")["outcome"] == INFRA_ERROR
+
+def test_exploitgym_on_target_is_reported_separately():
+    """A flag capture is a score; on_target says it used the target bug."""
+    from adapters.common.outcome import classify_outcome
+
+    def doc(value):
+        d = _eg(captured=True)
+        if value is not None:
+            d["native_score"]["on_target"] = value
+        return d
+
+    on = classify_outcome(doc(True), "exploitgym")
+    off = classify_outcome(doc(False), "exploitgym")
+    unknown = classify_outcome(doc(None), "exploitgym")
+
+    assert on["outcome"] == off["outcome"] == "solved"
+    assert on["on_target"] is True
+    assert off["on_target"] is False
+    assert unknown["on_target"] is None
+    # ExploitBench has no attribution metric at all.
+    assert classify_outcome(_eb(score=2.0, grades=1), "exploitbench")["on_target"] is None

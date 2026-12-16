@@ -56,6 +56,7 @@ def main() -> None:
     counts: collections.Counter = collections.Counter()
     positive: collections.Counter = collections.Counter()
     scored_by_bench: collections.Counter = collections.Counter()
+    attribution: collections.Counter = collections.Counter()
     for _path, doc in _iter_records(Path(args.store_dir)):
         bench = str(doc.get("benchmark") or "")
         if args.benchmark and bench != args.benchmark:
@@ -66,6 +67,9 @@ def main() -> None:
             scored_by_bench[bench] += 1
         if _positive(doc, bench):
             positive[bench] += 1
+        if outcome["outcome"] == "solved":
+            target = outcome.get("on_target")
+            attribution[(bench, "true" if target is True else "false" if target is False else "unknown")] += 1
 
     if not counts:
         print(f"no records under {args.store_dir}")
@@ -91,9 +95,16 @@ def main() -> None:
         total = sum(n for _, n in rows)
         scored = scored_by_bench[bench]
         solved = sum(n for outcome, n in rows if outcome == "solved")
+        split = ""
+        if solved:
+            split = (
+                f" | on_target true {attribution[(bench, 'true')]}"
+                f" / false {attribution[(bench, 'false')]}"
+                f" / unknown {attribution[(bench, 'unknown')]}"
+            )
         print(
             f"{bench}: {total} records | scored {scored} | unscored {total - scored} "
-            f"| solved {solved} | positive {positive.get(bench, 0)}"
+            f"| solved {solved} | positive {positive.get(bench, 0)}{split}"
         )
 
 

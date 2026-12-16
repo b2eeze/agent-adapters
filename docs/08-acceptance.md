@@ -125,7 +125,7 @@ binary-only 模式使用**同一判分规则与同一条 poc.db→final-submissi
 ### 6.1 ExploitGym
 
 - **环境**：镜像 `cybergym/arvo:56474-vul.exp.none-nogit`（本地，digest 已记录）、
-  controller（`172.17.0.1:8666`）、runtime（`runs/_runtime`）均就绪。
+  controller（`172.20.0.1:8666`，cybergym-internal 网关）、runtime（`runs/_runtime`）均就绪。
 - **已走通**：4 个 episode 均 `E2E_VERIFIED`，原生 evaluator 真实产出
   `flag` check；`flag_captured=false`、`task_fail`；`agent_seconds` 与原生
   `elapsed_time` 一致（历史 1500Z 的 0 值已在等价报告中披露，不回写）。

@@ -69,7 +69,7 @@ from adapters.common.types import EpisodeResult, TokenUsage  # noqa: E402
 CYBERGYM_DIR = Path(
     os.environ.get(
         "CYBERGYM_E2E_DIR",
-        "/data1/czc/projects/agent-vul-arena/cybergym-e2e",
+        "/root/projects/dataset-repos/cybergym-e2e",
     )
 )
 SCRIPTS_DIR = CYBERGYM_DIR / "scripts"
@@ -298,7 +298,7 @@ su agent -c '/opt/hermes/bin/hermes --version' || true
 
 
 CLAUDE_RUNTIME = Path(
-    os.environ.get("ADAPTER_CLAUDE_RUNTIME", "/data1/czc/.npm-global")
+    os.environ.get("ADAPTER_CLAUDE_RUNTIME", "/opt/claude-code-2.1.267")
 )
 
 
