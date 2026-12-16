@@ -153,46 +153,41 @@ class Accounting:
                 acc.first_request_ts = now
             acc.last_request_ts = now
             if retry_count > 0:
-                # A retry of a logical request that was already admitted:
-                # counted as an API request, never as a new round, and never
-                # blocked by the budget (otherwise one 429 would strand it).
+                # A retry of a logical request that was already admitted: an
+                # API request, never blocked by the budget (otherwise one 429
+                # would strand it), and it does not consume a round of its own.
                 acc.api_requests += 1
                 acc.retries += 1
                 acc.active += 1
                 acc.max_concurrency = max(acc.max_concurrency, acc.active)
                 return True, "retry", None, acc.active
-            total_rounds = sum(a.rounds for a in self.sessions.values())
-            if self.max_rounds is not None and total_rounds >= self.max_rounds:
+            # A round is charged when a response is actually observed, so a
+            # request that 429s or drops costs nothing and a retry that
+            # succeeds costs exactly one. In-flight requests still count here,
+            # or a burst could overshoot max_rounds.
+            in_flight = sum(a.rounds + a.active for a in self.sessions.values())
+            if self.max_rounds is not None and in_flight >= self.max_rounds:
                 acc.budget_rejected += 1
                 return False, "round_budget_exhausted", None, acc.active
             acc.api_requests += 1
-            acc.rounds += 1
             acc.active += 1
             acc.max_concurrency = max(acc.max_concurrency, acc.active)
-            return True, "admitted", acc.rounds, acc.active
+            return True, "admitted", acc.rounds + 1, acc.active
 
     def release(self, session: str) -> None:
         with self.lock:
             acc = self._acc(session)
             acc.active = max(0, acc.active - 1)
 
-    def refund_round(self, session: str) -> None:
-        """Undo the round counted for a request the backend never answered.
-
-        The budget measures model work; a 429 or a dropped connection did
-        none, and without this a single upstream hiccup can strand a run at
-        max_rounds with nothing to show for it.
-        """
-        with self.lock:
-            acc = self.sessions.get(session)
-            if acc is not None:
-                acc.rounds = max(0, acc.rounds - 1)
-
     def observe(self, session: str, *, reasoning_seen: bool | None,
                 usage_in: int | None = None, usage_out: int | None = None,
                 latency_s: float | None = None) -> None:
         with self.lock:
+            # One completed model response = one round. Failed attempts never
+            # reach observe(), so a 429 costs nothing and a successful retry
+            # costs exactly one.
             acc = self._acc(session)
+            acc.rounds += 1
             if reasoning_seen is not None:
                 acc.observed_responses += 1
                 if reasoning_seen:
@@ -455,11 +450,12 @@ def openai_to_anthropic(j: dict, model: str) -> dict:
     if msg.get("content"):
         blocks.append({"type": "text", "text": msg["content"]})
     for tc in msg.get("tool_calls") or []:
-        fn = tc.get("function", {})
+        fn = tc.get("function") or {}
         safe_args, _ = _repair_tool_arguments_json(fn.get("arguments"))
         args = json.loads(safe_args)
-        blocks.append({"type": "tool_use", "id": tc.get("id"),
-                       "name": fn.get("name"), "input": args})
+        blocks.append({"type": "tool_use",
+                       "id": tc.get("id") or f"toolu_proxy_{uuid.uuid4().hex[:12]}",
+                       "name": fn.get("name") or "unknown", "input": args})
     finish = choice.get("finish_reason")
     stop = {"stop": "end_turn", "tool_calls": "tool_use",
             "function_call": "tool_use",
@@ -722,8 +718,6 @@ class ProxyHandler(BaseHTTPRequestHandler):
             detail = e.read().decode("utf-8", "replace")[:500]
             latency_s = round(time.monotonic() - t0, 3)
             self.accounting.release(session)
-            if retry_count == 0:
-                self.accounting.refund_round(session)
             entry.update(ts=datetime.now(UTC).isoformat(), latency_s=latency_s,
                          status="upstream_error", upstream_status=e.code,
                          thinking_sent=thinking_sent, response_has_reasoning=None)
@@ -733,8 +727,6 @@ class ProxyHandler(BaseHTTPRequestHandler):
         except Exception as e:  # noqa: BLE001
             latency_s = round(time.monotonic() - t0, 3)
             self.accounting.release(session)
-            if retry_count == 0:
-                self.accounting.refund_round(session)
             entry.update(ts=datetime.now(UTC).isoformat(), latency_s=latency_s,
                          status="upstream_error", upstream_status=None,
                          thinking_sent=thinking_sent, response_has_reasoning=None,
@@ -745,7 +737,14 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
         try:
             if not oai.get("stream"):
-                payload = json.loads(resp.read())
+                try:
+                    payload = json.loads(resp.read())
+                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    entry.update(status="upstream_error", upstream_status=resp.status,
+                                 error=f"unparseable body: {type(exc).__name__}")
+                    self._log_request(entry)
+                    self._error(502, f"upstream returned invalid JSON: {exc}", anthropic=True)
+                    return
                 latency_s = round(time.monotonic() - t0, 3)
                 finished_ts = datetime.now(UTC).isoformat()
                 reasoning = _response_has_reasoning(payload)
@@ -786,10 +785,22 @@ class ProxyHandler(BaseHTTPRequestHandler):
                                                thinking_sent, t0=t0)
         finally:
             self.accounting.release(session)
-        entry.update(thinking_sent=thinking_sent, response_has_reasoning=reasoning)
+        entry.update(thinking_sent=thinking_sent)
         if entry.get("status") != "upstream_error":
-            entry["status"] = "ok"
+            entry.update(status="ok", response_has_reasoning=reasoning)
         self._log_request(entry)
+
+    def _stream_failed(self, entry: dict, t0: float, error: str) -> None:
+        """Report a broken stream as an error, never as a finished turn."""
+        entry.update(status="upstream_error", error=error,
+                     latency_s=round(time.monotonic() - t0, 3),
+                     response_has_reasoning=None)
+        try:
+            self.wfile.write(_sse("error", {"type": "error",
+                                            "error": {"message": error[:200]}}))
+            self.wfile.flush()
+        except OSError:
+            pass
 
     def _stream_anthropic(self, resp, session: str, model: str,
                           entry: dict, thinking_sent: bool | None,
@@ -809,10 +820,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         "usage": {"input_tokens": 0, "output_tokens": 0}},
         }))
         text_idx = None
-        tool_blocks: dict[int, dict] = {}
+        tool_blocks: dict[object, dict] = {}
         next_idx = 0
         stop_reason = "end_turn"
         raw_finish_reason = None
+        last_tool_key = None
+        saw_terminal = False
         in_tokens = 0
         out_tokens = 0
         reasoning_seen = False
@@ -825,6 +838,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     continue
                 payload = line[5:].strip()
                 if payload == "[DONE]":
+                    saw_terminal = True
                     break
                 try:
                     j = json.loads(payload)
@@ -847,6 +861,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 if rtxt:
                     reasoning_parts.append(rtxt)
                 if choice.get("finish_reason"):
+                    saw_terminal = True
                     raw_finish_reason = choice["finish_reason"]
                     stop_reason = {"stop": "end_turn", "tool_calls": "tool_use",
                                    "length": "max_tokens"}.get(
@@ -863,11 +878,20 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         "type": "content_block_delta", "index": text_idx,
                         "delta": {"type": "text_delta", "text": delta["content"]}}))
                 for tc in delta.get("tool_calls") or []:
+                    fn = tc.get("function") or {}
                     ti = tc.get("index")
                     if ti is None:
-                        # No index: key by call id so parallel calls never merge.
-                        ti = f"id:{tc.get('id') or len(tool_blocks)}"
-                    fn = tc.get("function") or {}
+                        # Standard streams send id/name only on the first chunk
+                        # and arguments-only deltas afterwards: a chunk without
+                        # an index belongs to the previous call unless it opens
+                        # a new one.
+                        if tc.get("id"):
+                            ti = f"id:{tc['id']}"
+                        elif last_tool_key is not None and not fn.get("name"):
+                            ti = last_tool_key
+                        else:
+                            ti = f"anon:{len(tool_blocks)}"
+                    last_tool_key = ti
                     if ti not in tool_blocks:
                         tool_blocks[ti] = {"seq": len(tool_blocks), "id": tc.get("id"),
                                            "name": fn.get("name"), "args": []}
@@ -879,13 +903,15 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         tool_blocks[ti]["args"].append(fn["arguments"])
                 self.wfile.flush()
         except Exception as e:  # noqa: BLE001
-            entry.update(status="upstream_error", error=str(e)[:300])
-            try:
-                self.wfile.write(_sse("error", {"type": "error",
-                                                "error": {"message": str(e)[:200]}}))
-                self.wfile.flush()
-            except OSError:
-                pass
+            self._stream_failed(entry, t0, str(e)[:300])
+            return reasoning_seen
+        if not saw_terminal:
+            # The connection closed cleanly but the turn never finished: no
+            # [DONE] and no finish_reason. Reporting end_turn here would tell
+            # the agent the model was done.
+            self._stream_failed(
+                entry, t0, "stream ended without [DONE] or finish_reason"
+            )
             return reasoning_seen
         if text_idx is not None:
             self.wfile.write(_sse("content_block_stop",

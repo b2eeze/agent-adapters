@@ -365,11 +365,36 @@ def test_round_budget_spans_sessions():
     assert reason == "round_budget_exhausted"
 
 
-def test_transient_failure_refunds_round():
-    """A 429/network error did no model work; it must not cost a round."""
+def test_rounds_count_completed_responses_only():
+    """A round is charged when a response arrives, so a 429 costs nothing and
+    a successful retry costs exactly one."""
     from adapters.common.llm_proxy import Accounting
 
     acc = Accounting(thinking="on", reasoning_effort=None, max_rounds=1)
     assert acc.admit("a", retry_count=0)[0] is True
-    acc.refund_round("a")
-    assert acc.admit("a", retry_count=0)[0] is True
+    # The first attempt never produced a response: no round is charged.
+    acc.release("a")
+    assert acc.snapshot()["total"]["rounds"] == 0
+    # The SDK retries; this one succeeds and costs the single round.
+    assert acc.admit("a", retry_count=1)[0] is True
+    acc.observe("a", reasoning_seen=False)
+    acc.release("a")
+    assert acc.snapshot()["total"]["rounds"] == 1
+    ok, reason, _, _ = acc.admit("a", retry_count=0)
+    assert ok is False and reason == "round_budget_exhausted"
+
+
+def test_tool_call_with_null_function_does_not_crash():
+    """Some backends emit "function": null; the turn must still convert."""
+    j = {
+        "choices": [{
+            "message": {"content": None, "tool_calls": [{"id": None, "function": None}]},
+            "finish_reason": "tool_calls",
+        }],
+        "usage": {},
+    }
+    out = openai_to_anthropic(j, "m")
+    block = out["content"][0]
+    assert block["type"] == "tool_use"
+    assert block["id"].startswith("toolu_proxy_")
+    assert block["name"] == "unknown"

@@ -1,6 +1,8 @@
 """Controller reachability and provenance fingerprint regressions."""
 from __future__ import annotations
 
+import json
+
 from adapters.common import provenance
 from adapters.exploitgym import preflight
 
@@ -166,3 +168,19 @@ def test_retry_rotates_previous_attempt(tmp_path):
     assert (prev / "result.json").read_text() == "{}"
     # A fresh run leaves an empty/absent directory alone.
     assert mod._rotate_previous_attempt(tmp_path / "missing") is None
+
+
+def test_resume_retries_infra_but_not_silent_partials(tmp_path):
+    mod = _run_matrix_module()
+    path = tmp_path / "result.json"
+
+    path.write_text(json.dumps({"failure_kind": "infra", "verification_status": "PARTIAL"}))
+    assert mod._should_skip(path, resume=True, retry_infra=False)[0] is False
+
+    # PARTIAL with no failure kind: the agent ran and never submitted. Retrying
+    # would spend another full round budget for nothing.
+    path.write_text(json.dumps({"failure_kind": None, "verification_status": "PARTIAL"}))
+    assert mod._should_skip(path, resume=True, retry_infra=True)[0] is True
+
+    path.write_text(json.dumps({"failure_kind": "scoring_error", "verification_status": "PARTIAL"}))
+    assert mod._should_skip(path, resume=True, retry_infra=True)[0] is False

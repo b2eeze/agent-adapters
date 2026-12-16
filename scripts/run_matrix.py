@@ -403,7 +403,9 @@ def _should_skip(result_path: Path, *, resume: bool, retry_infra: bool) -> tuple
         # Infrastructure failures are not results: never let a plain --resume
         # record them as finished.
         return False, None
-    if retry_infra and (fk == "scoring_error" or vs == "PARTIAL"):
+    if retry_infra and (fk == "scoring_error" or (vs == "PARTIAL" and fk is not None)):
+        # PARTIAL with no failure_kind means the agent ran and simply never
+        # submitted: re-running it would burn another full round budget.
         return False, None
     return True, rj
 
@@ -439,7 +441,14 @@ def _summarize_md(records: list[dict], out_path: Path) -> None:
             f"| {rj.get('wall_seconds', rec.get('matrix_wall_seconds', '-'))} "
             f"| {rj.get('failure_kind') or '-'} |"
         )
-    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _atomic_write(out_path, "\n".join(lines) + "\n")
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def _set_oom_score_adj(score: int) -> None:
@@ -447,6 +456,27 @@ def _set_oom_score_adj(score: int) -> None:
         Path("/proc/self/oom_score_adj").write_text(f"{score}\n", encoding="utf-8")
     except OSError:
         pass
+
+
+def _attempts_path(out_dir: Path) -> Path:
+    return out_dir.with_name(out_dir.name + ".attempts")
+
+
+def _read_attempts(out_dir: Path) -> int:
+    try:
+        return int(_attempts_path(out_dir).read_text(encoding="utf-8").strip() or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def _bump_attempts(out_dir: Path) -> int:
+    count = _read_attempts(out_dir) + 1
+    path = _attempts_path(out_dir)
+    tmp = path.with_suffix(".tmp")
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    tmp.write_text(f"{count}\n", encoding="utf-8")
+    os.replace(tmp, path)
+    return count
 
 
 def _rotate_previous_attempt(out_dir: Path) -> Path | None:
@@ -471,14 +501,28 @@ def _run_one(entry: dict, effective_aslr: str, args: argparse.Namespace) -> dict
     result_path = out_dir / "result.json"
     store_dir = Path(args.store_dir) if args.store_dir else None
     skip, existing = _should_skip(result_path, resume=args.resume, retry_infra=args.retry_infra)
+    if not skip and result_path.is_file() and _read_attempts(out_dir) >= args.max_resume_retries:
+        # A permanently broken run must not be retried forever: --retry-infra
+        # now re-runs infra/scoring failures, so without a cap every resume
+        # would spend another full budget on the same task.
+        print(f"[matrix] giving up on {out_dir.name} after {_read_attempts(out_dir)} attempt(s)",
+              flush=True)
+        try:
+            existing = json.loads(result_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            existing = None
+        skip = True
     if skip:
         rec_path = None
         if store_dir is not None:
-            rec_path = export_run_record(
-                out_dir, store_dir,
-                benchmark=entry["benchmark"], task=entry["task"],
-                model=entry["model"], agent=entry["agent"],
-            )
+            try:
+                rec_path = export_run_record(
+                    out_dir, store_dir,
+                    benchmark=entry["benchmark"], task=entry["task"],
+                    model=entry["model"], agent=entry["agent"],
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(f"[matrix] warn: record export failed for {out_dir}: {exc}", flush=True)
         return {
             **entry, "resumed": True, "returncode": 0,
             "result_json": existing,
@@ -487,6 +531,7 @@ def _run_one(entry: dict, effective_aslr: str, args: argparse.Namespace) -> dict
 
     _rotate_previous_attempt(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    _bump_attempts(out_dir)
     argv, env = _build_cmd(
         bench=entry["benchmark"],
         task=entry["task"],
@@ -572,7 +617,10 @@ def main() -> None:
     p.add_argument("--prefetch", type=int, default=2, help="With --auto-pull, asynchronously prefetch this many upcoming tasks ahead (0 to disable)")
     p.add_argument("--prune-task-image", action="store_true", help="Remove task-specific Docker images after each task finishes")
     p.add_argument("--resume", action="store_true")
-    p.add_argument("--retry-infra", action="store_true", help="With --resume, re-run entries failed with infra_error/UNVERIFIED")
+    p.add_argument("--retry-infra", action="store_true",
+                   help="With --resume, re-run infra_error/UNVERIFIED/SCORING_ERROR/PARTIAL entries")
+    p.add_argument("--max-resume-retries", type=int, default=2,
+                   help="Give up on an entry after this many attempts (default 2)")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--skip-preflight", action="store_true",
                    help="do not run the ExploitGym preflight before scheduling")
@@ -637,7 +685,7 @@ def main() -> None:
         "runs": plan,
     }
     manifest_path = matrix_dir / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _atomic_write(manifest_path, json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
     print(
         f"[matrix] manifest: {manifest_path} ({len(tasks)} tasks, {len(plan)} runs, "
         f"workers={args.workers}, timeout={args.timeout}, max_rounds={args.max_rounds})",
@@ -663,7 +711,7 @@ def main() -> None:
             "n_finished": len(results),
             "results": results,
         }
-        summary_path.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _atomic_write(summary_path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
         _summarize_md(results, summary_md)
 
     done_count = 0
