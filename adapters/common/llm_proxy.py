@@ -573,7 +573,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
     # -- POST --------------------------------------------------------------
     def do_POST(self) -> None:
         path = self.path.split("?", 1)[0]
-        if path.endswith("/messages"):
+        if path.endswith("/messages/count_tokens"):
+            self._handle_count_tokens()
+        elif path.endswith("/messages"):
             self._handle_anthropic()
         elif path.endswith("/chat/completions"):
             self._handle_openai()
@@ -583,7 +585,15 @@ class ProxyHandler(BaseHTTPRequestHandler):
     def _read_json(self) -> dict | None:
         length = int(self.headers.get("Content-Length", 0))
         try:
-            return json.loads(self.rfile.read(length))
+            raw = self.rfile.read(length)
+        except Exception:  # noqa: BLE001
+            raw = b""
+        self._last_body_len = len(raw)
+        self._last_body_head = raw[:200].decode("utf-8", "replace")
+        self._last_encoding = self.headers.get("Content-Encoding", "")
+        self._last_transfer = self.headers.get("Transfer-Encoding", "")
+        try:
+            return json.loads(raw)
         except (json.JSONDecodeError, ValueError):
             return None
 
@@ -598,9 +608,43 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self._log_request(base)
         return admitted, base
 
+    def _handle_count_tokens(self) -> None:
+        """Local approximation of Anthropic's /v1/messages/count_tokens.
+
+        Claude Code calls this endpoint once tool output grows large; without
+        it the client aborts the run with a synthetic 400. We only need a
+        plausible input-token figure, so estimate from the serialized payload
+        instead of forwarding to the OpenAI-compatible upstream.
+        """
+        req = self._read_json()
+        if req is None:
+            self._error(400, "bad json", anthropic=True)
+            return
+        payload = json.dumps(
+            {"system": req.get("system"), "messages": req.get("messages"),
+             "tools": req.get("tools")},
+            ensure_ascii=False, default=str,
+        )
+        est = max(1, int(len(payload) / 3.5))
+        self._log_request({
+            "ts": datetime.now(UTC).isoformat(), "protocol": "anthropic",
+            "session": self._session(), "status": "count_tokens",
+            "body_len": len(payload), "estimated_input_tokens": est,
+        })
+        self._send_json(200, {"input_tokens": est})
+
     def _handle_anthropic(self) -> None:
         req = self._read_json()
         if req is None:
+            self._log_request({
+                "ts": datetime.now(UTC).isoformat(), "protocol": "anthropic",
+                "session": self._session(), "status": "bad_json",
+                "body_len": getattr(self, "_last_body_len", None),
+                "body_head": getattr(self, "_last_body_head", ""),
+                "content_encoding": getattr(self, "_last_encoding", ""),
+                "transfer_encoding": getattr(self, "_last_transfer", ""),
+                "content_length": self.headers.get("Content-Length"),
+            })
             self._error(400, "bad json", anthropic=True)
             return
         session = self._session()
