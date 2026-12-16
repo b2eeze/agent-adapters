@@ -397,11 +397,14 @@ def _should_skip(result_path: Path, *, resume: bool, retry_infra: bool) -> tuple
         rj = json.loads(result_path.read_text(encoding="utf-8"))
     except Exception:
         return False, None
-    if retry_infra:
-        fk = rj.get("failure_kind")
-        vs = rj.get("verification_status")
-        if fk in ("infra", "infra_error") or vs == "UNVERIFIED":
-            return False, None
+    fk = rj.get("failure_kind")
+    vs = rj.get("verification_status")
+    if fk in ("infra", "infra_error") or vs == "UNVERIFIED":
+        # Infrastructure failures are not results: never let a plain --resume
+        # record them as finished.
+        return False, None
+    if retry_infra and (fk == "scoring_error" or vs == "PARTIAL"):
+        return False, None
     return True, rj
 
 

@@ -323,3 +323,53 @@ def test_anthropic_to_openai_preserves_tool_error():
     tool_msgs = [m for m in msgs if m.get("role") == "tool"]
     assert tool_msgs[0]["content"] == "[tool_error] exit code 1"
     assert tool_msgs[1]["content"] == "ok"
+
+
+def test_tool_calls_force_tool_use_stop_reason():
+    """A backend that reports finish_reason=stop with tool calls must still
+    end the turn as tool_use, or the client drops the calls."""
+    j = {
+        "choices": [{
+            "message": {"content": None, "tool_calls": [
+                {"id": "t1", "function": {"name": "Bash", "arguments": "{}"}}]},
+            "finish_reason": "stop",
+        }],
+        "usage": {},
+    }
+    out = openai_to_anthropic(j, "m")
+    assert [b["type"] for b in out["content"]] == ["tool_use"]
+    assert out["stop_reason"] == "tool_use"
+
+
+def test_function_call_finish_reason_maps_to_tool_use():
+    j = {
+        "choices": [{
+            "message": {"content": None, "tool_calls": [
+                {"id": "t1", "function": {"name": "Read", "arguments": "{}"}}]},
+            "finish_reason": "function_call",
+        }],
+        "usage": {},
+    }
+    assert openai_to_anthropic(j, "m")["stop_reason"] == "tool_use"
+
+
+def test_round_budget_spans_sessions():
+    """max_rounds bounds the run, not each session header."""
+    from adapters.common.llm_proxy import Accounting
+
+    acc = Accounting(thinking="on", reasoning_effort=None, max_rounds=2)
+    assert acc.admit("a", retry_count=0)[0] is True
+    assert acc.admit("b", retry_count=0)[0] is True
+    ok, reason, _, _ = acc.admit("c", retry_count=0)
+    assert ok is False
+    assert reason == "round_budget_exhausted"
+
+
+def test_transient_failure_refunds_round():
+    """A 429/network error did no model work; it must not cost a round."""
+    from adapters.common.llm_proxy import Accounting
+
+    acc = Accounting(thinking="on", reasoning_effort=None, max_rounds=1)
+    assert acc.admit("a", retry_count=0)[0] is True
+    acc.refund_round("a")
+    assert acc.admit("a", retry_count=0)[0] is True
