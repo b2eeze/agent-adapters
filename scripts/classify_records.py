@@ -51,6 +51,17 @@ def main() -> None:
     p.add_argument("--store-dir", default="/data/eval_records")
     p.add_argument("--benchmark", default=None, help="only this benchmark")
     p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.add_argument(
+        "--recompute",
+        action="store_true",
+        help="ignore the outcome stored in the record and re-classify it",
+    )
+    p.add_argument(
+        "--legacy-flag-unknown",
+        action="store_true",
+        help="treat upstream 'flag.txt not found' as unknown (stores collected "
+             "before the network fix, where the agent could not reach the server)",
+    )
     args = p.parse_args()
 
     counts: collections.Counter = collections.Counter()
@@ -61,7 +72,9 @@ def main() -> None:
         bench = str(doc.get("benchmark") or "")
         if args.benchmark and bench != args.benchmark:
             continue
-        outcome = doc.get("outcome") or classify_outcome(doc, bench)
+        outcome = (None if args.recompute else doc.get("outcome")) or classify_outcome(
+            doc, bench, legacy_flag_not_found=args.legacy_flag_unknown
+        )
         counts[(bench, str(doc.get("model")), str(doc.get("agent")), outcome["outcome"])] += 1
         if outcome.get("scored"):
             scored_by_bench[bench] += 1

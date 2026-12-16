@@ -135,3 +135,34 @@ def test_check_container_cleanup_opt_out(monkeypatch):
         preflight.PreflightConfig(cleanup_containers=False), out
     )
     assert "disabled" in out[-1].detail
+
+
+def _run_matrix_module():
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    spec = importlib.util.spec_from_file_location("run_matrix_test", root / "scripts" / "run_matrix.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_retry_rotates_previous_attempt(tmp_path):
+    """A retry must not inherit the previous attempt's result.json."""
+    mod = _run_matrix_module()
+    out_dir = tmp_path / "run"
+    out_dir.mkdir()
+    (out_dir / "result.json").write_text("{}")
+    (out_dir / "grade_calls.jsonl").write_text("old\n")
+
+    prev = mod._rotate_previous_attempt(out_dir)
+
+    assert prev == tmp_path / "run.prev"
+    assert not out_dir.exists()
+    assert (prev / "result.json").read_text() == "{}"
+    # A fresh run leaves an empty/absent directory alone.
+    assert mod._rotate_previous_attempt(tmp_path / "missing") is None

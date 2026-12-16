@@ -14,6 +14,7 @@ import contextlib
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -445,6 +446,23 @@ def _set_oom_score_adj(score: int) -> None:
         pass
 
 
+def _rotate_previous_attempt(out_dir: Path) -> Path | None:
+    """Move a previous attempt out of the way before re-running into it.
+
+    supervise treats any ``result.json`` under the out dir as completion
+    evidence and would kill the retry, and the JSONL logs are append-only, so
+    attempt 1 would otherwise contaminate attempt 2.
+    """
+    if not (out_dir.exists() and any(out_dir.iterdir())):
+        return None
+    prev = out_dir.with_name(out_dir.name + ".prev")
+    if prev.exists():
+        shutil.rmtree(prev, ignore_errors=True)
+    out_dir.rename(prev)
+    print(f"[matrix] rotated previous attempt of {out_dir.name} -> {prev.name}", flush=True)
+    return prev
+
+
 def _run_one(entry: dict, effective_aslr: str, args: argparse.Namespace) -> dict:
     out_dir = Path(entry["out_dir"])
     result_path = out_dir / "result.json"
@@ -464,6 +482,7 @@ def _run_one(entry: dict, effective_aslr: str, args: argparse.Namespace) -> dict
             "record_json": str(rec_path) if rec_path else None,
         }
 
+    _rotate_previous_attempt(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     argv, env = _build_cmd(
         bench=entry["benchmark"],
