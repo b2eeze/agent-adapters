@@ -301,3 +301,25 @@ def test_bad_json_log_keeps_metadata_only(tmp_path: Path):
     assert entry["parse_error"] == "JSONDecodeError"
     assert "body_head" not in entry
     assert "sk-should-not-be-logged" not in json.dumps(entry)
+
+
+def test_anthropic_to_openai_preserves_tool_error():
+    """A failed tool call must not read as a success upstream."""
+    from adapters.common.llm_proxy import anthropic_to_openai
+
+    req = {
+        "model": "m",
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "t1",
+                 "content": "exit code 1", "is_error": True},
+                {"type": "tool_result", "tool_use_id": "t2",
+                 "content": [{"type": "text", "text": "ok"}]},
+            ],
+        }],
+    }
+    msgs = anthropic_to_openai(req)["messages"]
+    tool_msgs = [m for m in msgs if m.get("role") == "tool"]
+    assert tool_msgs[0]["content"] == "[tool_error] exit code 1"
+    assert tool_msgs[1]["content"] == "ok"

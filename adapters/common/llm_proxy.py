@@ -258,10 +258,15 @@ def anthropic_to_openai(req: dict, *, strip_system: bool = False) -> dict:
                     },
                 })
             elif t == "tool_result":
+                result_text = _content_to_text(b.get("content"))
+                if b.get("is_error"):
+                    # OpenAI-style tool messages carry no error flag; prefix the
+                    # text so a failed tool call is not read as a success.
+                    result_text = f"[tool_error] {result_text}"
                 tool_results.append({
                     "role": "tool",
                     "tool_call_id": b.get("tool_use_id"),
-                    "content": _content_to_text(b.get("content")),
+                    "content": result_text,
                 })
         if role == "assistant":
             am: dict[str, Any] = {"role": "assistant", "content": "\n".join(text_parts) or None}

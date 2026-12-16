@@ -491,7 +491,7 @@ def main() -> None:
     p.add_argument("--agents", default=",".join(DEFAULT_AGENTS), help="Comma-separated agents (claude-code,hermes)")
     p.add_argument("--thinking", choices=["on", "off", "auto"], default="on")
     p.add_argument("--reasoning-effort", default=None)
-    p.add_argument("--max-rounds", type=int, default=100)
+    p.add_argument("--max-rounds", type=int, default=300)
     p.add_argument("--timeout", type=int, default=0, help="Business timeout in seconds (0 = unlimited, 100r cutoff)")
     p.add_argument("--zombie-timeout", type=int, default=86400, help="Deadlock guard when --timeout 0 (default 24h)")
     p.add_argument("--workers", type=int, default=1)

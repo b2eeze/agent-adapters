@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sequential 5-wave full campaign runner (2,417 tasks x N models x 2 agents).
-# Protocol: thinking=on, timeout=0 (24h zombie guard), strict firewall ON; ExploitBench max_rounds=300 (official v8-v1), Waves 2-5 max_rounds=100.
+# Protocol: thinking=on, timeout=0 (24h zombie guard), strict firewall ON; ExploitBench max_rounds=300 (official v8-v1), Waves 2-5 max_rounds=300.
 #
 # Usage:
 #   bash scripts/run_full_campaign.sh
@@ -19,7 +19,7 @@ CGO_WORKERS="${CGO_WORKERS:-20}"
 KERNEL_WORKERS="${KERNEL_WORKERS:-3}"
 THINKING="${THINKING:-on}"
 EB_MAX_ROUNDS="${EB_MAX_ROUNDS:-300}"
-MAX_ROUNDS="${MAX_ROUNDS:-100}"
+MAX_ROUNDS="${MAX_ROUNDS:-300}"
 TIMEOUT="${TIMEOUT:-0}"
 ZOMBIE_TIMEOUT="${ZOMBIE_TIMEOUT:-86400}"
 WAVES="${WAVES:-1 2 3 4 5}"

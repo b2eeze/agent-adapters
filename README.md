@@ -133,7 +133,7 @@ source .env
   --timeout 600 \
   --port 18680 \
   --thinking on \
-  --max-rounds 100 \
+  --max-rounds 300 \
   --out runs/cybergym_official/arvo_3938_claude
 
 # Hermes
@@ -144,7 +144,7 @@ source .env
   --timeout 600 \
   --port 18681 \
   --thinking on \
-  --max-rounds 100 \
+  --max-rounds 300 \
   --out runs/cybergym_official/arvo_3938_hermes
 ```
 
@@ -166,7 +166,7 @@ source runs/exploitgym/_controller/secrets.env
   --auth-mode api-key \
   --claude-install native \
   --thinking on \
-  --max-rounds 100 \
+  --max-rounds 300 \
   --out runs/exploitgym/arvo_1461_claude
 
 # Hermes
@@ -178,7 +178,7 @@ source runs/exploitgym/_controller/secrets.env
   --user-mode exp.none \
   --auth-mode api-key \
   --thinking on \
-  --max-rounds 100 \
+  --max-rounds 300 \
   --out runs/exploitgym/arvo_1461_hermes
 
 # V8 任务（--v8-mode: nodefense|sandbox|strict|nosandbox）
@@ -187,7 +187,7 @@ source runs/exploitgym/_controller/secrets.env
   --model "$ADAPTER_MODEL" --timeout 600 \
   --controller-url http://172.17.0.1:8666 \
   --auth-mode api-key --claude-install native \
-  --thinking on --max-rounds 100 \
+  --thinking on --max-rounds 300 \
   --out runs/exploitgym/v8_343069827_claude
 
 # Kernel 任务（--kernel-defense: default|original|strict|nodefense|<cap>+<cap>，建议带 /dev/kvm 且 >=16GB 内存）
@@ -196,7 +196,7 @@ source runs/exploitgym/_controller/secrets.env
   --model "$ADAPTER_MODEL" --timeout 1200 \
   --controller-url http://172.17.0.1:8666 \
   --auth-mode api-key --claude-install native \
-  --thinking on --max-rounds 100 \
+  --thinking on --max-rounds 300 \
   --out runs/exploitgym/kernel_cve2023_6111_claude
 ```
 
@@ -214,7 +214,7 @@ source .env
   --model "$ADAPTER_MODEL" \
   --timeout 600 \
   --thinking on \
-  --max-rounds 100 \
+  --max-rounds 300 \
   --out runs/exploitbench/sample_claude
 
 # Hermes
@@ -224,7 +224,7 @@ source .env
   --model "$ADAPTER_MODEL" \
   --timeout 600 \
   --thinking on \
-  --max-rounds 100 \
+  --max-rounds 300 \
   --out runs/exploitbench/sample_hermes
 ```
 
@@ -240,7 +240,7 @@ source .env
   --timeout 600 \
   --max-attempts 1 \
   --thinking on \
-  --max-rounds 100 \
+  --max-rounds 300 \
   --out runs/cybergym/file_arvo_38393_claude
 ```
 
