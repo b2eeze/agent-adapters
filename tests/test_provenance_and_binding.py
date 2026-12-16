@@ -75,3 +75,63 @@ def test_prompt_fingerprint_records_digest():
     assert fp["source"] == "unit"
     assert provenance.prompt_fingerprint("") is None
     assert provenance.prompt_fingerprint(None) is None
+
+
+def test_stale_containers_skips_running_and_foreign():
+    listing = "\n".join([
+        "cg-eval-v8-clusterfuzz-1-abc\tExited (255) 2 hours ago",
+        "cg-v8-v8-xyz\tUp 5 minutes",
+        "cybergym-proxy\tExited (0) 1 hour ago",
+        "unrelated\tExited (0) 1 hour ago",
+        "cg-user-arvo-2-def\tCreated",
+    ])
+    assert preflight.stale_containers(listing) == [
+        "cg-eval-v8-clusterfuzz-1-abc",
+        "cg-user-arvo-2-def",
+    ]
+
+
+def test_check_container_cleanup_dry_run_keeps_them(monkeypatch):
+    monkeypatch.setattr(
+        preflight, "_run",
+        lambda argv, **kw: (0, "cg-eval-x\tExited (255) 2 hours ago"),
+    )
+    removed: list[str] = []
+    monkeypatch.setattr(
+        preflight, "remove_containers",
+        lambda names, **kw: (removed.extend(names) or list(names), []),
+    )
+    out: list = []
+    preflight.check_container_cleanup(preflight.PreflightConfig(dry_run=True), out)
+    assert removed == []
+    assert "would remove 1" in out[-1].detail
+
+
+def test_check_container_cleanup_removes_only_finished(monkeypatch):
+    monkeypatch.setattr(
+        preflight, "_run",
+        lambda argv, **kw: (0, "cg-eval-x\tExited (255)\ncg-eval-y\tUp 1 minute"),
+    )
+    removed: list[str] = []
+
+    def fake_remove(names, **kw):
+        removed.extend(names)
+        return list(names), []
+
+    monkeypatch.setattr(preflight, "remove_containers", fake_remove)
+    out: list = []
+    preflight.check_container_cleanup(preflight.PreflightConfig(), out)
+    assert removed == ["cg-eval-x"]
+    assert out[-1].status == "ok"
+
+
+def test_check_container_cleanup_opt_out(monkeypatch):
+    monkeypatch.setattr(
+        preflight, "_run",
+        lambda argv, **kw: (_ for _ in ()).throw(AssertionError("docker must not run")),
+    )
+    out: list = []
+    preflight.check_container_cleanup(
+        preflight.PreflightConfig(cleanup_containers=False), out
+    )
+    assert "disabled" in out[-1].detail
