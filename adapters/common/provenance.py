@@ -7,6 +7,7 @@ filesystem / Docker / the agent binary at run time.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -124,6 +125,21 @@ def data_version(benchmark: str) -> dict[str, Any]:
     return {}
 
 
+def prompt_fingerprint(text: str | None, source: str | None = None) -> dict[str, Any] | None:
+    """Identify the exact prompt text handed to the agent.
+
+    A run is only comparable to an official one if the prompt is the same, so
+    the digest is recorded even though the text itself is large.
+    """
+    if not text:
+        return None
+    return {
+        "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "chars": len(text),
+        "source": source,
+    }
+
+
 def build_provenance(
     benchmark: str,
     *,
@@ -136,6 +152,8 @@ def build_provenance(
     eval_config: dict[str, Any] | None = None,
     env_overrides: dict[str, Any] | None = None,
     data_extra: dict[str, Any] | None = None,
+    prompt: str | None = None,
+    prompt_source: str | None = None,
 ) -> dict[str, Any]:
     repo_commits = {
         "cybergym_e2e": git_head(CYBERGYM_DIR),
@@ -149,10 +167,23 @@ def build_provenance(
         for name, audited in AUDITED_REPO_COMMITS.items()
         if (actual := repo_commits.get(name)) and actual != audited
     }
+    # A repo without a readable HEAD (no .git) cannot be compared at all; call
+    # that "unknown" instead of silently reporting no drift.
+    drift_status: dict[str, dict[str, Any]] = {}
+    for name, audited in AUDITED_REPO_COMMITS.items():
+        actual = repo_commits.get(name)
+        if actual is None:
+            status = "unknown"
+        elif actual == audited:
+            status = "matched"
+        else:
+            status = "drifted"
+        drift_status[name] = {"status": status, "audited": audited, "actual": actual}
     return {
         "benchmark": benchmark,
         "repo_commits": repo_commits,
         "repo_commit_drift": drift,
+        "repo_drift_status": drift_status,
         "harbor_version": harbor_version(),
         "data": {**data_version(benchmark), **(data_extra or {})},
         "requested_image": requested_image,
@@ -164,6 +195,7 @@ def build_provenance(
         "model": model,
         "eval_config": eval_config or {},
         "env_overrides": env_overrides or {},
+        "prompt": prompt_fingerprint(prompt, prompt_source),
     }
 
 

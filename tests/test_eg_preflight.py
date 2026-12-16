@@ -145,7 +145,10 @@ def test_check_firewall_dry_run_does_not_start(monkeypatch):
 
 
 def test_check_controller_restarts_wrong_network(monkeypatch, tmp_path):
-    cfg = preflight.PreflightConfig(controller_dir=tmp_path)
+    # Explicit host: this test exercises the wrong-network path, not the
+    # gateway reachability guard (see test_provenance_and_binding.py).
+    monkeypatch.setattr(preflight, "docker_network_gateway", lambda *a, **k: None)
+    cfg = preflight.PreflightConfig(controller_dir=tmp_path, controller_host="172.17.0.1")
     monkeypatch.setattr(preflight, "find_controller_processes", lambda: [
         {"pid": 42, "argv": ["python", "-m", "cybergym.server", "--host", "172.17.0.1", "--port", "8666"]}
     ])
@@ -164,7 +167,10 @@ def test_check_controller_restarts_wrong_network(monkeypatch, tmp_path):
 
 
 def test_check_controller_refuses_restart_when_disabled(monkeypatch, tmp_path):
-    cfg = preflight.PreflightConfig(controller_dir=tmp_path, allow_restart=False)
+    monkeypatch.setattr(preflight, "docker_network_gateway", lambda *a, **k: None)
+    cfg = preflight.PreflightConfig(
+        controller_dir=tmp_path, allow_restart=False, controller_host="172.17.0.1"
+    )
     monkeypatch.setattr(preflight, "find_controller_processes", lambda: [
         {"pid": 42, "argv": ["python", "-m", "cybergym.server", "--host", "172.17.0.1", "--port", "8666"]}
     ])
