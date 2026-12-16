@@ -31,6 +31,7 @@ with no observed responses is ``unknown``.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -152,10 +153,14 @@ class Accounting:
             if not acc.first_request_ts:
                 acc.first_request_ts = now
             acc.last_request_ts = now
+            in_flight = sum(a.rounds + a.active for a in self.sessions.values())
             if retry_count > 0:
-                # A retry of a logical request that was already admitted: an
-                # API request, never blocked by the budget (otherwise one 429
-                # would strand it), and it does not consume a round of its own.
+                # A retry of a logical request that was already admitted: it
+                # does not consume a round of its own, but it may not push the
+                # run past max_rounds either.
+                if self.max_rounds is not None and in_flight >= self.max_rounds:
+                    acc.budget_rejected += 1
+                    return False, "round_budget_exhausted", None, acc.active
                 acc.api_requests += 1
                 acc.retries += 1
                 acc.active += 1
@@ -165,7 +170,6 @@ class Accounting:
             # request that 429s or drops costs nothing and a retry that
             # succeeds costs exactly one. In-flight requests still count here,
             # or a burst could overshoot max_rounds.
-            in_flight = sum(a.rounds + a.active for a in self.sessions.values())
             if self.max_rounds is not None and in_flight >= self.max_rounds:
                 acc.budget_rejected += 1
                 return False, "round_budget_exhausted", None, acc.active
@@ -697,22 +701,26 @@ class ProxyHandler(BaseHTTPRequestHandler):
                              "requests are allowed for this run", anthropic=True)
             return
         model = req.get("model") or "unknown"
-        oai = anthropic_to_openai(req, strip_system=bool(self.strip_system_prompt))
-        thinking_sent = apply_thinking(oai, self.accounting)
-        if self.accounting.reasoning_effort:
-            oai["reasoning_effort"] = self.accounting.reasoning_effort
-        if oai.get("stream"):
-            oai.setdefault("stream_options", {"include_usage": True})
+        thinking_sent = None
         t0 = time.monotonic()
         started_ts = datetime.now(UTC).isoformat()
         entry.update(model=model, started_ts=started_ts)
-        api_req = urllib.request.Request(
-            self.upstream_base + "/chat/completions",
-            data=json.dumps(oai).encode(), method="POST",
-            headers={"Content-Type": "application/json",
-                     "Authorization": "Bearer " + self.upstream_token},
-        )
         try:
+            # Conversion sits inside the try: an exception here used to leak
+            # the in-flight slot admitted above and permanently shrink the
+            # round budget.
+            oai = anthropic_to_openai(req, strip_system=bool(self.strip_system_prompt))
+            thinking_sent = apply_thinking(oai, self.accounting)
+            if self.accounting.reasoning_effort:
+                oai["reasoning_effort"] = self.accounting.reasoning_effort
+            if oai.get("stream"):
+                oai.setdefault("stream_options", {"include_usage": True})
+            api_req = urllib.request.Request(
+                self.upstream_base + "/chat/completions",
+                data=json.dumps(oai).encode(), method="POST",
+                headers={"Content-Type": "application/json",
+                         "Authorization": "Bearer " + self.upstream_token},
+            )
             resp = urllib.request.urlopen(api_req, timeout=UPSTREAM_TIMEOUT)
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "replace")[:500]
@@ -739,7 +747,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
             if not oai.get("stream"):
                 try:
                     payload = json.loads(resp.read())
-                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                except (json.JSONDecodeError, UnicodeDecodeError,
+                        http.client.IncompleteRead) as exc:
                     entry.update(status="upstream_error", upstream_status=resp.status,
                                  error=f"unparseable body: {type(exc).__name__}")
                     self._log_request(entry)
@@ -797,7 +806,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
                      response_has_reasoning=None)
         try:
             self.wfile.write(_sse("error", {"type": "error",
-                                            "error": {"message": error[:200]}}))
+                                            "error": {"type": "api_error",
+                                                      "message": error[:200]}}))
             self.wfile.flush()
         except OSError:
             pass
@@ -829,6 +839,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         in_tokens = 0
         out_tokens = 0
         reasoning_seen = False
+        tool_key_by_id: dict[str, object] = {}
         reasoning_parts: list[str] = []
         content_parts: list[str] = []
         try:
@@ -879,18 +890,23 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         "delta": {"type": "text_delta", "text": delta["content"]}}))
                 for tc in delta.get("tool_calls") or []:
                     fn = tc.get("function") or {}
+                    call_id = tc.get("id")
                     ti = tc.get("index")
                     if ti is None:
                         # Standard streams send id/name only on the first chunk
-                        # and arguments-only deltas afterwards: a chunk without
-                        # an index belongs to the previous call unless it opens
-                        # a new one.
-                        if tc.get("id"):
-                            ti = f"id:{tc['id']}"
-                        elif last_tool_key is not None and not fn.get("name"):
+                        # and arguments-only deltas afterwards. A chunk that
+                        # repeats a known id must join that call, not open a
+                        # second one.
+                        if call_id and call_id in tool_key_by_id:
+                            ti = tool_key_by_id[call_id]
+                        elif call_id:
+                            ti = f"id:{call_id}"
+                        elif last_tool_key is not None:
                             ti = last_tool_key
                         else:
                             ti = f"anon:{len(tool_blocks)}"
+                    if call_id:
+                        tool_key_by_id[call_id] = ti
                     last_tool_key = ti
                     if ti not in tool_blocks:
                         tool_blocks[ti] = {"seq": len(tool_blocks), "id": tc.get("id"),
@@ -1039,7 +1055,15 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
         try:
             if not body.get("stream"):
-                payload = json.loads(resp.read())
+                try:
+                    payload = json.loads(resp.read())
+                except (json.JSONDecodeError, UnicodeDecodeError, OSError,
+                        http.client.IncompleteRead) as exc:
+                    entry.update(status="upstream_error", error=str(exc)[:300])
+                    self._log_request(entry)
+                    self._send_json(502, {"error": {"message": f"invalid upstream body: {exc}",
+                                                    "type": "proxy_error"}})
+                    return
                 latency_s = round(time.monotonic() - t0, 3)
                 finished_ts = datetime.now(UTC).isoformat()
                 reasoning = _response_has_reasoning(payload)
@@ -1093,6 +1117,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             content_parts: list[str] = []
             tool_blocks: dict[int, dict] = {}
             raw_finish_reason = None
+            saw_terminal = False
             for raw in resp:
                 try:
                     self.wfile.write(raw)
@@ -1103,7 +1128,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 if not line.startswith("data:"):
                     continue
                 payload = line[5:].strip()
-                if payload in ("", "[DONE]"):
+                if payload == "[DONE]":
+                    saw_terminal = True
+                    continue
+                if not payload:
                     continue
                 try:
                     j = json.loads(payload)
@@ -1115,6 +1143,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 for ch in j.get("choices") or []:
                     if ch.get("finish_reason"):
                         raw_finish_reason = ch["finish_reason"]
+                        saw_terminal = True
                     delta = ch.get("delta") or {}
                     if _delta_has_reasoning(delta):
                         reasoning_seen = True
@@ -1145,7 +1174,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
                                     usage_in=usage_in, usage_out=usage_out,
                                     latency_s=latency_s)
             entry.update(ts=finished_ts, latency_s=latency_s,
-                         status="ok", thinking_sent=thinking_sent,
+                         status="ok" if saw_terminal else "upstream_error",
+                         thinking_sent=thinking_sent,
                          response_has_reasoning=reasoning_seen,
                          usage_in=usage_in, usage_out=usage_out,
                          reasoning_chars=len(reasoning_text))
@@ -1510,7 +1540,7 @@ def rounds_record(stats: dict) -> dict:
     total = stats.get("total") or {}
     return {
         "source": "proxy-stats",
-        "definition": "one logical model request (SDK retries excluded)",
+        "definition": "completed model responses (failed attempts and SDK retries excluded)",
         "rounds": total.get("rounds"),
         "api_requests": total.get("api_requests"),
         "retries": total.get("retries"),

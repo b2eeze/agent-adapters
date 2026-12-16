@@ -471,11 +471,7 @@ def _read_attempts(out_dir: Path) -> int:
 
 def _bump_attempts(out_dir: Path) -> int:
     count = _read_attempts(out_dir) + 1
-    path = _attempts_path(out_dir)
-    tmp = path.with_suffix(".tmp")
-    tmp.parent.mkdir(parents=True, exist_ok=True)
-    tmp.write_text(f"{count}\n", encoding="utf-8")
-    os.replace(tmp, path)
+    _atomic_write(_attempts_path(out_dir), f"{count}\n")
     return count
 
 
@@ -501,7 +497,8 @@ def _run_one(entry: dict, effective_aslr: str, args: argparse.Namespace) -> dict
     result_path = out_dir / "result.json"
     store_dir = Path(args.store_dir) if args.store_dir else None
     skip, existing = _should_skip(result_path, resume=args.resume, retry_infra=args.retry_infra)
-    if not skip and result_path.is_file() and _read_attempts(out_dir) >= args.max_resume_retries:
+    if (not skip and args.resume and result_path.is_file()
+            and _read_attempts(out_dir) >= args.max_resume_retries + 1):
         # A permanently broken run must not be retried forever: --retry-infra
         # now re-runs infra/scoring failures, so without a cap every resume
         # would spend another full budget on the same task.
@@ -620,7 +617,7 @@ def main() -> None:
     p.add_argument("--retry-infra", action="store_true",
                    help="With --resume, re-run infra_error/UNVERIFIED/SCORING_ERROR/PARTIAL entries")
     p.add_argument("--max-resume-retries", type=int, default=2,
-                   help="Give up on an entry after this many attempts (default 2)")
+                   help="Re-runs allowed per entry under --resume before giving up (default 2)")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--skip-preflight", action="store_true",
                    help="do not run the ExploitGym preflight before scheduling")

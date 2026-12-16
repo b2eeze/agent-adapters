@@ -398,3 +398,18 @@ def test_tool_call_with_null_function_does_not_crash():
     assert block["type"] == "tool_use"
     assert block["id"].startswith("toolu_proxy_")
     assert block["name"] == "unknown"
+
+
+def test_retry_cannot_overshoot_budget():
+    """A retry must not slip past max_rounds after another request completed."""
+    from adapters.common.llm_proxy import Accounting
+
+    acc = Accounting(thinking="on", reasoning_effort=None, max_rounds=1)
+    assert acc.admit("a", retry_count=0)[0] is True
+    acc.release("a")                      # 429: nothing charged
+    assert acc.admit("b", retry_count=0)[0] is True
+    acc.observe("b", reasoning_seen=False)
+    acc.release("b")                      # rounds == 1 == max_rounds
+    ok, reason, _, _ = acc.admit("a", retry_count=1)
+    assert ok is False
+    assert reason == "round_budget_exhausted"
