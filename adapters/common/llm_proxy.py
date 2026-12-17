@@ -34,6 +34,7 @@ import argparse
 import http.client
 import json
 import os
+import random
 import re
 import signal
 import socket
@@ -53,6 +54,15 @@ from typing import Any
 
 CC_DB = os.environ.get("ADAPTER_CC_SWITCH_DB", "/root/.cc-switch/cc-switch.db")
 UPSTREAM_TIMEOUT = float(os.environ.get("ADAPTER_PROXY_UPSTREAM_TIMEOUT", "300"))
+# Transient upstream failures (429/5xx, dropped sockets) are absorbed here
+# instead of being handed to the agent: both agent CLIs retry only a fixed
+# number of times and then exit 0 mid-run, which used to be recorded as a
+# completed run.
+UPSTREAM_MAX_ATTEMPTS = int(os.environ.get("ADAPTER_PROXY_RETRY_MAX_ATTEMPTS", "7"))
+UPSTREAM_RETRY_BASE = float(os.environ.get("ADAPTER_PROXY_RETRY_BASE_SECONDS", "2.0"))
+UPSTREAM_RETRY_CAP = float(os.environ.get("ADAPTER_PROXY_RETRY_CAP_SECONDS", "60.0"))
+UPSTREAM_RETRY_BUDGET = float(os.environ.get("ADAPTER_PROXY_RETRY_BUDGET_SECONDS", "900.0"))
+RETRYABLE_UPSTREAM_STATUS = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
 
 PER_RUN_LOG_DIR = "llm_proxy"
 
@@ -101,6 +111,9 @@ class SessionAccount:
     active: int = 0
     first_request_ts: str = ""
     last_request_ts: str = ""
+    upstream_retries: int = 0
+    upstream_retry_exhausted: int = 0
+    last_upstream_status: int | None = None
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -116,6 +129,9 @@ class SessionAccount:
             "max_concurrency": self.max_concurrency,
             "first_request_ts": self.first_request_ts or None,
             "last_request_ts": self.last_request_ts or None,
+            "upstream_retries": self.upstream_retries,
+            "upstream_retry_exhausted": self.upstream_retry_exhausted,
+            "last_upstream_status": self.last_upstream_status,
         }
 
 
@@ -186,6 +202,22 @@ class Accounting:
             acc = self._acc(session)
             acc.active = max(0, acc.active - 1)
 
+    def note_upstream_retry(self, session: str, *, status: int | None = None) -> None:
+        """A transient upstream failure that the proxy is going to retry."""
+        with self.lock:
+            acc = self._acc(session)
+            acc.upstream_retries += 1
+            if status is not None:
+                acc.last_upstream_status = status
+
+    def note_upstream_exhausted(self, session: str, *, status: int | None = None) -> None:
+        """The proxy gave up: the agent is about to lose its model backend."""
+        with self.lock:
+            acc = self._acc(session)
+            acc.upstream_retry_exhausted += 1
+            if status is not None:
+                acc.last_upstream_status = status
+
     def observe(self, session: str, *, reasoning_seen: bool | None,
                 usage_in: int | None = None, usage_out: int | None = None,
                 latency_s: float | None = None) -> None:
@@ -213,12 +245,16 @@ class Accounting:
                 key: sum(s[key] for s in sessions.values())
                 for key in ("rounds", "api_requests", "retries", "budget_rejected",
                             "observed_responses", "responses_with_reasoning",
-                            "usage_in", "usage_out")
+                            "usage_in", "usage_out",
+                            "upstream_retries", "upstream_retry_exhausted")
             }
             total["llm_seconds"] = round(
                 sum(float(s.get("llm_seconds") or 0.0) for s in sessions.values()), 3)
             total["max_concurrency"] = max(
                 (s["max_concurrency"] for s in sessions.values()), default=0)
+            total["last_upstream_status"] = max(
+                (s["last_upstream_status"] for s in sessions.values()
+                 if s.get("last_upstream_status") is not None), default=None)
         return {
             "kind": "adapter-llm-proxy-stats",
             "thinking_config": {
@@ -522,6 +558,81 @@ def estimate_input_tokens(payload: str) -> int:
 
 
 # ── HTTP handler ───────────────────────────────────────────────────────────
+# ── upstream retry ─────────────────────────────────────────────────────────
+def _retry_after_seconds(exc: Exception | None) -> float | None:
+    headers = getattr(exc, "headers", None)
+    if headers is None:
+        return None
+    try:
+        raw = headers.get("Retry-After")
+    except Exception:  # noqa: BLE001 - header access must never mask the fault
+        return None
+    if not raw:
+        return None
+    try:
+        return max(0.0, float(str(raw).strip()))
+    except (TypeError, ValueError):
+        return None
+
+
+def _upstream_retry_delay(attempt: int, exc: Exception | None) -> float:
+    retry_after = _retry_after_seconds(exc)
+    if retry_after is not None:
+        return min(UPSTREAM_RETRY_CAP, retry_after)
+    base = min(UPSTREAM_RETRY_CAP, UPSTREAM_RETRY_BASE * (2 ** max(0, attempt - 1)))
+    # Jitter keeps concurrent runs from retrying in lockstep.
+    return base * (0.5 + random.random())
+
+
+def open_upstream_with_retry(req: urllib.request.Request, *, accounting: Accounting,
+                             session: str, entry: dict):
+    """POST *req*, absorbing transient failures, then return the response.
+
+    A 429 used to go straight back to the agent; once its own three retries
+    were spent it exited 0 with a half-finished trajectory that looked like a
+    completed run. Retrying here keeps exactly one logical request in flight
+    (the admission slot is already held), so a failed attempt still costs no
+    round.
+    """
+    deadline = time.monotonic() + UPSTREAM_RETRY_BUDGET
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            resp = urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT)
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            if status not in RETRYABLE_UPSTREAM_STATUS:
+                entry["upstream_attempts"] = attempt
+                raise
+            delay = _upstream_retry_delay(attempt, exc)
+            if attempt >= UPSTREAM_MAX_ATTEMPTS or time.monotonic() + delay > deadline:
+                entry["upstream_attempts"] = attempt
+                entry["retry_exhausted"] = True
+                accounting.note_upstream_exhausted(session, status=status)
+                raise
+            try:
+                exc.close()
+            except Exception:  # noqa: BLE001 - already failing, do not mask it
+                pass
+            entry.setdefault("upstream_retry_statuses", []).append(status)
+            accounting.note_upstream_retry(session, status=status)
+        except Exception as exc:  # noqa: BLE001 - transport faults are transient too
+            delay = _upstream_retry_delay(attempt, None)
+            if attempt >= UPSTREAM_MAX_ATTEMPTS or time.monotonic() + delay > deadline:
+                entry["upstream_attempts"] = attempt
+                entry["retry_exhausted"] = True
+                accounting.note_upstream_exhausted(session, status=None)
+                raise
+            accounting.note_upstream_retry(session, status=None)
+            if isinstance(exc, urllib.error.URLError):
+                entry.setdefault("upstream_errors", []).append(str(exc.reason)[:120])
+        else:
+            entry["upstream_attempts"] = attempt
+            return resp
+        time.sleep(delay)
+
+
 class ProxyHandler(BaseHTTPRequestHandler):
     server_version = "adapter-llm-proxy"
     protocol_version = "HTTP/1.1"
@@ -727,7 +838,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 headers={"Content-Type": "application/json",
                          "Authorization": "Bearer " + self.upstream_token},
             )
-            resp = urllib.request.urlopen(api_req, timeout=UPSTREAM_TIMEOUT)
+            resp = open_upstream_with_retry(
+                api_req, accounting=self.accounting, session=session, entry=entry)
         except urllib.error.HTTPError as e:
             try:
                 detail = e.read().decode("utf-8", "replace")[:500]
@@ -1040,11 +1152,14 @@ class ProxyHandler(BaseHTTPRequestHandler):
         started_ts = datetime.now(UTC).isoformat()
         entry.update(model=model, started_ts=started_ts)
         try:
-            resp = urllib.request.urlopen(
+            resp = open_upstream_with_retry(
                 self._upstream_post(json.dumps(body).encode()),
-                timeout=UPSTREAM_TIMEOUT)
+                accounting=self.accounting, session=session, entry=entry)
         except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", "replace")[:800]
+            try:
+                detail = e.read().decode("utf-8", "replace")[:800]
+            except Exception:  # noqa: BLE001 - body may already be closed
+                detail = f"HTTP {e.code}"
             latency_s = round(time.monotonic() - t0, 3)
             self.accounting.release(session)
             entry.update(ts=datetime.now(UTC).isoformat(), latency_s=latency_s,
