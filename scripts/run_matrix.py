@@ -36,6 +36,13 @@ PYTHON = sys.executable
 # pulls take a host-wide lock and run one at a time.
 PULL_LOCK_PATH = Path(os.environ.get("ADAPTER_PULL_LOCK",
                                      "/var/lock/agent-adapters-pull.lock"))
+# A pull that never returns used to hold the lock forever and stall every
+# lane, so each attempt is bounded. The canonical ghcr.io/gcr.io name is
+# unreachable from this host, so it only gets a short final attempt.
+PULL_ATTEMPT_TIMEOUT = float(os.environ.get("ADAPTER_PULL_TIMEOUT", "900"))
+PULL_CANONICAL_TIMEOUT = float(os.environ.get("ADAPTER_PULL_CANONICAL_TIMEOUT", "300"))
+PULL_ATTEMPTS = int(os.environ.get("ADAPTER_PULL_ATTEMPTS", "3"))
+PULL_RETRY_SLEEP = float(os.environ.get("ADAPTER_PULL_RETRY_SLEEP", "30"))
 
 DEFAULT_MODELS = [
     "qwen3.8-max",
@@ -226,6 +233,23 @@ def _pull_lock():
             fh.close()
 
 
+def _docker_pull(cand: str, timeout: float) -> bool:
+    """Pull one candidate tag with a hard time bound."""
+    try:
+        res = subprocess.run(["docker", "pull", cand], capture_output=True,
+                             text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        print(f"[matrix] pull {cand}: timed out after {int(timeout)}s", flush=True)
+        subprocess.run(["pkill", "-f", f"docker pull {cand}"], capture_output=True)
+        return False
+    if res.returncode != 0:
+        lines = [ln for ln in (res.stderr or "").strip().splitlines() if ln.strip()]
+        print(f"[matrix] pull {cand}: failed ({lines[-1][:160] if lines else 'no detail'})",
+              flush=True)
+        return False
+    return True
+
+
 def _pull_with_mirror(image: str) -> bool:
     """Pull *image* via fast China mirror first, then retag to canonical name."""
     if _docker_has_image(image):
@@ -243,15 +267,25 @@ def _pull_with_mirror(image: str) -> bool:
             candidates.append("docker.1ms.run/" + image)
         candidates.append(image)
 
-        for cand in candidates:
-            res = subprocess.run(["docker", "pull", cand], capture_output=True, text=True)
-            if res.returncode == 0:
-                if cand != image:
-                    subprocess.run(["docker", "tag", cand, image], check=False,
-                                   capture_output=True)
-                    subprocess.run(["docker", "rmi", cand], check=False,
-                                   capture_output=True)
-                return True
+        # Mirrors get retries: they fail transiently. The canonical name is the
+        # last resort and is only worth one short attempt.
+        for cand in candidates[:-1]:
+            for attempt in range(1, PULL_ATTEMPTS + 1):
+                if _docker_pull(cand, PULL_ATTEMPT_TIMEOUT):
+                    break
+                if attempt < PULL_ATTEMPTS:
+                    time.sleep(PULL_RETRY_SLEEP * attempt)
+            else:
+                continue
+            if cand != image:
+                subprocess.run(["docker", "tag", cand, image], check=False,
+                               capture_output=True)
+                subprocess.run(["docker", "rmi", cand], check=False,
+                               capture_output=True)
+            return True
+
+        if _docker_pull(candidates[-1], PULL_CANONICAL_TIMEOUT):
+            return True
         return False
 
 
