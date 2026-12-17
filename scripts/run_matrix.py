@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 import json
 import math
 import os
@@ -29,6 +30,12 @@ from adapters.exploitgym.preflight import resolve_controller_host
 
 RUNS = WORKSPACE / "runs"
 PYTHON = sys.executable
+
+# Unpacking a 64-108 GB ExploitBench image is the one genuinely CPU-heavy
+# step here. Two lanes unpacking at once saturate the four-core host, so
+# pulls take a host-wide lock and run one at a time.
+PULL_LOCK_PATH = Path(os.environ.get("ADAPTER_PULL_LOCK",
+                                     "/var/lock/agent-adapters-pull.lock"))
 
 DEFAULT_MODELS = [
     "qwen3.8-max",
@@ -198,27 +205,54 @@ def _docker_has_image(image: str) -> bool:
     ).returncode == 0
 
 
+@contextlib.contextmanager
+def _pull_lock():
+    """Hold the host-wide pull lock; degrade to no lock if it is unusable."""
+    try:
+        PULL_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+        fh = PULL_LOCK_PATH.open("w")
+    except OSError as exc:
+        print(f"[matrix] warn: pull lock unavailable ({exc}); pulling unserialised",
+              flush=True)
+        yield
+        return
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        finally:
+            fh.close()
+
+
 def _pull_with_mirror(image: str) -> bool:
     """Pull *image* via fast China mirror first, then retag to canonical name."""
     if _docker_has_image(image):
         return True
-    candidates: list[str] = []
-    if image.startswith("ghcr.io/"):
-        candidates.append("ghcr.1ms.run/" + image[len("ghcr.io/"):])
-    elif image.startswith("gcr.io/"):
-        candidates.append("gcr.m.daocloud.io/" + image[len("gcr.io/"):])
-    elif "/" in image and "." not in image.split("/", 1)[0]:
-        candidates.append("docker.1ms.run/" + image)
-    candidates.append(image)
-
-    for cand in candidates:
-        res = subprocess.run(["docker", "pull", cand], capture_output=True, text=True)
-        if res.returncode == 0:
-            if cand != image:
-                subprocess.run(["docker", "tag", cand, image], check=False, capture_output=True)
-                subprocess.run(["docker", "rmi", cand], check=False, capture_output=True)
+    with _pull_lock():
+        # Another lane may have pulled it while this one waited for the lock.
+        if _docker_has_image(image):
             return True
-    return False
+        candidates: list[str] = []
+        if image.startswith("ghcr.io/"):
+            candidates.append("ghcr.1ms.run/" + image[len("ghcr.io/"):])
+        elif image.startswith("gcr.io/"):
+            candidates.append("gcr.m.daocloud.io/" + image[len("gcr.io/"):])
+        elif "/" in image and "." not in image.split("/", 1)[0]:
+            candidates.append("docker.1ms.run/" + image)
+        candidates.append(image)
+
+        for cand in candidates:
+            res = subprocess.run(["docker", "pull", cand], capture_output=True, text=True)
+            if res.returncode == 0:
+                if cand != image:
+                    subprocess.run(["docker", "tag", cand, image], check=False,
+                                   capture_output=True)
+                    subprocess.run(["docker", "rmi", cand], check=False,
+                                   capture_output=True)
+                return True
+        return False
 
 
 def _ensure_cybergym_data(task: str) -> None:
