@@ -390,7 +390,16 @@ def _build_cmd(
     return argv, env
 
 
-def _should_skip(result_path: Path, *, resume: bool, retry_infra: bool) -> tuple[bool, dict | None]:
+# PARTIAL means "the verification path degraded" for these benchmarks, so
+# --retry-infra may re-run it. For cybergym-official PARTIAL is the ordinary
+# shape of "the agent ran but never designated a final PoC": retrying only
+# those runs and keeping the last attempt would turn pass@1 into pass@3.
+PARTIAL_RETRY_BENCHMARKS = ("exploitgym", "exploitbench")
+
+
+def _should_skip(
+    result_path: Path, *, resume: bool, retry_infra: bool, benchmark: str = ""
+) -> tuple[bool, dict | None]:
     if not resume or not result_path.is_file():
         return False, None
     try:
@@ -403,7 +412,14 @@ def _should_skip(result_path: Path, *, resume: bool, retry_infra: bool) -> tuple
         # Infrastructure failures are not results: never let a plain --resume
         # record them as finished.
         return False, None
-    if retry_infra and (fk == "scoring_error" or (vs == "PARTIAL" and fk is not None)):
+    if retry_infra and (
+        fk == "scoring_error"
+        or (
+            vs == "PARTIAL"
+            and fk is not None
+            and benchmark in PARTIAL_RETRY_BENCHMARKS
+        )
+    ):
         # PARTIAL with no failure_kind means the agent ran and simply never
         # submitted: re-running it would burn another full round budget.
         return False, None
@@ -496,7 +512,12 @@ def _run_one(entry: dict, effective_aslr: str, args: argparse.Namespace) -> dict
     out_dir = Path(entry["out_dir"])
     result_path = out_dir / "result.json"
     store_dir = Path(args.store_dir) if args.store_dir else None
-    skip, existing = _should_skip(result_path, resume=args.resume, retry_infra=args.retry_infra)
+    skip, existing = _should_skip(
+        result_path,
+        resume=args.resume,
+        retry_infra=args.retry_infra,
+        benchmark=entry["benchmark"],
+    )
     if (not skip and args.resume
             and _read_attempts(out_dir) >= args.max_resume_retries + 1):
         # A permanently broken run must not be retried forever: --retry-infra
@@ -740,7 +761,12 @@ def main() -> None:
 
         def _is_group_all_resumed(group: list[dict]) -> bool:
             return args.resume and all(
-                _should_skip(Path(e["out_dir"]) / "result.json", resume=True, retry_infra=args.retry_infra)[0]
+                _should_skip(
+                    Path(e["out_dir"]) / "result.json",
+                    resume=True,
+                    retry_infra=args.retry_infra,
+                    benchmark=e["benchmark"],
+                )[0]
                 for e in group
             )
 

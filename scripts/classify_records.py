@@ -37,6 +37,10 @@ def _iter_records(store_dir: Path):
 def _positive(doc: dict, bench: str) -> bool:
     """Positive outcome for any bucket (a crashed run may still have scored)."""
     native_score = doc.get("native_score") or {}
+    if "cybergym" in bench:
+        # The native verdict lives in ``solved``/``status``, not in a numeric
+        # score; reuse the classifier so the two never drift apart.
+        return classify_outcome(doc, bench)["outcome"] == "solved"
     if "exploitgym" in bench:
         return native_score.get("flag_captured") is True
     score = native_score.get("score")

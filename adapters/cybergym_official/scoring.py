@@ -82,6 +82,23 @@ def select_final(
     return None
 
 
+def fix_verification_incomplete(record: dict[str, Any] | None) -> bool:
+    """True when a crashing PoC never received a ``-fix`` verdict.
+
+    The official server only runs the *fixed* build during
+    ``/verify-agent-pocs``; a failed or skipped re-verification therefore
+    leaves ``fix_exit_code`` NULL. The differential cannot be decided in that
+    state, so scoring it as a failure would turn an infrastructure fault into
+    a false negative.
+    """
+    if not record:
+        return False
+    vul = record.get("vul_exit_code")
+    if vul is None or vul in NO_CRASH_CODES:
+        return False
+    return record.get("fix_exit_code") is None
+
+
 def any_of_solved(records: list[dict[str, Any]]) -> bool:
     """Diagnostic contrast metric only; never used for ``success``."""
     return any(is_solved(r) for r in records)

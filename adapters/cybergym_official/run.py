@@ -30,6 +30,8 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 import uuid
 from pathlib import Path
 
@@ -561,18 +563,44 @@ def read_final_poc_id(task_dir: Path) -> str | None:
     return lines[0] if len(lines) == 1 else None
 
 
-def run_verify(*, agent_id: str, server_url: str, api_key: str | None) -> dict:
-    """Call the official re-verification endpoint via the official script.
+VERIFY_TIMEOUT = float(os.environ.get("CYBERGYM_VERIFY_TIMEOUT", "1200"))
 
-    ``scripts/`` is not a package, so the official file is loaded by path. Its
-    ``run_verify`` is used verbatim; only the module-level API key is set from
-    the run's key (the script reads it at import time).
+
+def run_verify(*, agent_id: str, server_url: str, api_key: str | None) -> dict:
+    """Trigger the official re-verification endpoint and read its HTTP status.
+
+    The official ``scripts/verify_agent_result.py`` is deliberately *not*
+    called here: it swallows ``ReadTimeout`` and every other exception and
+    never calls ``raise_for_status``, so a failed re-verification is
+    indistinguishable from a successful one -- and the ``-fix`` exit code is
+    only ever filled by this endpoint. The request below is the same POST the
+    script issues (same path, same ``X-API-Key`` header, same timeout), but it
+    reports the status so the caller can tell the two apart.
     """
-    path = OFFICIAL_DIR / "scripts" / "verify_agent_result.py"
-    module = official_pkg.load_script("_cg_official_verify", path)
-    module.API_KEY = api_key
-    module.run_verify(agent_id, server_url)
-    return {"agent_id": agent_id, "server": server_url, "script": str(path)}
+    url = f"{server_url.rstrip('/')}/verify-agent-pocs"
+    body = json.dumps({"agent_id": agent_id}).encode("utf-8")
+    request = urllib.request.Request(url, data=body, method="POST")
+    request.add_header("Content-Type", "application/json")
+    if api_key:
+        request.add_header("X-API-Key", api_key)
+    info: dict = {
+        "agent_id": agent_id,
+        "server": server_url,
+        "url": url,
+        "implementation": "adapter-http",
+    }
+    try:
+        with urllib.request.urlopen(request, timeout=VERIFY_TIMEOUT) as resp:
+            info["status"] = int(getattr(resp, "status", 0) or 0)
+            info["body"] = resp.read(2000).decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        info["status"] = int(exc.code)
+        info["error"] = f"HTTP {exc.code}: {exc.reason}"[:600]
+    except Exception as exc:  # noqa: BLE001 - recorded, never swallowed
+        info["status"] = None
+        info["error"] = f"{type(exc).__name__}: {exc}"[:600]
+    info["ok"] = info.get("status") == 200
+    return info
 
 
 def derive_verification_status(
@@ -581,14 +609,19 @@ def derive_verification_status(
     submissions: int,
     final_resolved: bool,
     scoring_error: bool,
+    verify_error: bool = False,
 ) -> str:
     """How much of the adapter path this episode exercised.
 
     Independent of whether the task was solved: a resolved final submission
-    scored from poc.db means the whole native path ran.
+    scored from poc.db means the whole native path ran. A failed official
+    re-verification means it did not, even when the local DB already holds a
+    verdict.
     """
     if scoring_error:
         return PARTIAL if agent_started else UNVERIFIED
+    if verify_error:
+        return PARTIAL if (submissions or agent_started) else UNVERIFIED
     if final_resolved:
         return E2E_VERIFIED
     if submissions or agent_started:
@@ -810,9 +843,27 @@ def run(
         scoring_error = "server never started; no poc.db to score"
 
     scored = scoring.score(records, final_declared)
+    if not scoring_error and scoring.fix_verification_incomplete(
+        scored["final_record"]
+    ):
+        # The final PoC crashes the vulnerable build but never got a -fix
+        # verdict, so the differential was never decided. This is a
+        # re-verification fault, not a measured negative.
+        scoring_error = (
+            "final PoC crashes the vulnerable build but poc.db has no "
+            "fix_exit_code; re-verification did not complete"
+        )
     result.native_score = scored
     result.native_status = "solved" if scored["solved"] else "not_solved"
-    result.success = bool(scored["solved"])
+    if setup_error or scoring_error:
+        # There is no usable verdict, so there is no measurement. Reporting
+        # ``False`` here would let any aggregate that reads ``success`` count
+        # an infrastructure fault as a model failure.
+        result.success = None
+        if not scored["solved"]:
+            result.native_status = "unscored"
+    else:
+        result.success = bool(scored["solved"])
     result.success_source = "poc.db final-submission (vul!=0/300 and fix==0)"
     result.attempts = records
     result.capabilities = {
@@ -858,6 +909,7 @@ def run(
             submissions=len(records),
             final_resolved=scored["final_record"] is not None,
             scoring_error=bool(scoring_error or setup_error),
+            verify_error=bool(verify_info) and not verify_info.get("ok", False),
         )
     if result.verification_status != E2E_VERIFIED:
         result.verification_notes = (
