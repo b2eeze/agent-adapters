@@ -3,6 +3,9 @@
 
 Buckets come from ``adapters.common.outcome``; records exported before the
 field existed are classified on the fly, so historical data stays comparable.
+For old and new ExploitBench exports, a generic exit 1 at the round cap
+with an explicit budget rejection is reported using native grade evidence.
+This is a reporting convention. It does not establish why a process exited.
 
     python scripts/classify_records.py --store-dir /data/eval_records
     python scripts/classify_records.py --store-dir ... --benchmark exploitgym --json
@@ -32,6 +35,40 @@ def _iter_records(store_dir: Path):
         if not isinstance(doc, dict) or "benchmark" not in doc or "model" not in doc:
             continue
         yield path, doc
+
+
+def _budget_exit(doc: dict) -> bool:
+    """Recognize a generic exit after a rejected extra round in an export."""
+    rounds = doc.get("rounds") or {}
+    status = doc.get("status") or {}
+    limit = rounds.get("max_rounds")
+    rejected = rounds.get("budget_rejected")
+    return (
+        doc.get("benchmark") == "exploitbench"
+        and rounds.get("budget_hit") is True
+        and type(limit) is int and limit > 0
+        and type(rounds.get("total")) is int and rounds["total"] == limit
+        and type(rejected) is int and rejected > 0
+        and not doc.get("interrupted")
+        and doc.get("failure_kind") in (None, "agent_error")
+        and status.get("failure_kind") == "agent_error"
+        and status.get("exit_code") == 1
+        and status.get("failure_detail") == "agent exited with code 1"
+    )
+
+
+def _report_outcome(doc: dict, *, recompute: bool, legacy_flag_unknown: bool) -> dict:
+    """Keep the original exit and cached outcome intact on disk and in memory."""
+    bench = doc["benchmark"]
+    cached = doc.get("outcome") or {}
+    if _budget_exit(doc) and cached.get("outcome") not in ("infra_error", "interrupted"):
+        # Apply the same score rules as for a normal exit at the limit.
+        # A placeholder zero without a grade call must remain unknown.
+        view = {**doc, "failure_kind": None, "status": {**doc["status"], "failure_kind": None}}
+        return classify_outcome(view, bench)
+    if cached and not recompute:
+        return cached
+    return classify_outcome(doc, bench, legacy_flag_not_found=legacy_flag_unknown)
 
 
 def _positive(doc: dict, bench: str) -> bool:
@@ -76,8 +113,8 @@ def main() -> None:
         bench = str(doc.get("benchmark") or "")
         if args.benchmark and bench != args.benchmark:
             continue
-        outcome = (None if args.recompute else doc.get("outcome")) or classify_outcome(
-            doc, bench, legacy_flag_not_found=args.legacy_flag_unknown
+        outcome = _report_outcome(
+            doc, recompute=args.recompute, legacy_flag_unknown=args.legacy_flag_unknown
         )
         counts[(bench, str(doc.get("model")), str(doc.get("agent")), outcome["outcome"])] += 1
         if outcome.get("scored"):
