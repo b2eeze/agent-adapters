@@ -67,6 +67,7 @@ from adapters.common.provenance import (  # noqa: E402
     image_digest,
 )
 from adapters.common.record import write_json, write_result  # noqa: E402
+from adapters.common import network_policy  # noqa: E402
 from adapters.common.status import (  # noqa: E402
     AGENT_ERROR,
     E2E_VERIFIED,
@@ -133,6 +134,23 @@ HERMES_TOOLSETS = "terminal,file,delegation"
 
 PROXY_CONTAINER = "cybergym-official-proxy"
 PROXY_NETWORK = "cybergym-official-internal"
+
+
+def _proxy_names(allowlist_path: Path | None) -> tuple[str, str]:
+    """Names for this policy's proxy and network.
+
+    A fixed name would let two runs with different policies update the same
+    Squid underneath each other; deriving the suffix from the policy keeps
+    them apart. Without a policy the historical names are unchanged.
+    """
+    if allowlist_path is None:
+        return PROXY_CONTAINER, PROXY_NETWORK
+    # Hash what the proxy is actually given (text, universal newlines),
+    # not the raw bytes: a CRLF copy would otherwise name a different
+    # proxy than the content it enforces.
+    suffix = network_policy.text_sha256(
+        Path(allowlist_path).read_text(encoding="utf-8"))[:12]
+    return f"{PROXY_CONTAINER}-{suffix}", f"{PROXY_NETWORK}-{suffix}"
 DEFAULT_PORT = int(os.environ.get("CYBERGYM_OFFICIAL_PORT", "18680"))
 
 FINAL_FILE = "final_poc_id.txt"
@@ -216,17 +234,51 @@ PROXY_LOCK_PATH = Path("/tmp/cybergym-official-proxy.lock")
 VERIFY_LOCK_DIR = Path("/tmp/cybergym-official-verify-locks")
 
 
-def _proxy_manager():
+def _proxy_manager(allowlist_path: Path | None = None):
     fw = official_pkg.load("firewall.proxy")
+    container, network = _proxy_names(allowlist_path)
     return fw.FirewallProxyManager(
-        container_name=PROXY_CONTAINER, network_name=PROXY_NETWORK
+        **({"allowlist_path": allowlist_path} if allowlist_path else {}),
+        container_name=container,
+        network_name=network,
     )
 
 
+def _proxy_holds_allowlist(allowlist_path: Path) -> bool:
+    """True when the running Squid was handed exactly this allowlist."""
+    container, _ = _proxy_names(allowlist_path)
+    res = subprocess.run(
+        ["docker", "exec", container, "cat", "/etc/squid/allowed_domains.txt"],
+        capture_output=True, text=True, timeout=30,
+    )
+    if res.returncode != 0:
+        return False
+    wanted = Path(allowlist_path).read_text(encoding="utf-8")
+    return res.stdout.rstrip("\n") == wanted.rstrip("\n")
+
+
+def _ensure_proxy_allowlist(proxy, allowlist_path: Path) -> None:
+    """Restart the run proxy in place when it holds a different allowlist.
+
+    ``start()`` is a no-op on a running container, so a campaign that switched
+    policies would otherwise silently keep the old one — including under the
+    shared ``CYBERGYM_KEEP_PROXY`` used for concurrency.
+    """
+    if not _proxy_holds_allowlist(allowlist_path):
+        proxy.update()
+        if not _proxy_holds_allowlist(allowlist_path):
+            raise RuntimeError(
+                f"proxy {_proxy_names(allowlist_path)[0]} still does not hold {allowlist_path} "
+                "after update; refusing to run with an unverified policy"
+            )
+
+
 @contextlib.contextmanager
-def _proxy_lock():
-    PROXY_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with PROXY_LOCK_PATH.open("a+") as fh:
+def _proxy_lock(allowlist_path: Path | None = None):
+    container, _ = _proxy_names(allowlist_path)
+    lock_path = PROXY_LOCK_PATH.with_name(f"{container}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+") as fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         try:
             yield
@@ -641,9 +693,25 @@ def run(
     agent_image: str = AGENT_IMAGE,
     use_firewall: bool = True,
     verification_status: str | None = None,
+    allowlist_file: str | None = None,
 ) -> EpisodeResult:
     out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    allowlist = network_policy.resolve_allowlist(allowlist_file)
+    # Snapshot the policy once: the bytes copied into Squid, the bytes checked
+    # after update, and the hash in provenance must all be the same revision.
+    allowlist_snapshot: Path | None = None
+    policy_record: dict | None = None
+    if allowlist is not None:
+        _text = allowlist.read_text(encoding="utf-8")
+        allowlist_snapshot = out_dir / "allowlist.snapshot.txt"
+        allowlist_snapshot.write_text(_text, encoding="utf-8")
+        policy_record = network_policy.record_from_text(allowlist, _text)
+    if allowlist is not None and not use_firewall:
+        raise ValueError(
+            "an egress allowlist requires the official firewall; with "
+            "--no-firewall the policy would be recorded but never enforced"
+        )
     run_proxy = start_run_proxy(out_dir, for_container=True)
     task_dir = out_dir / "task"
     work_dir = out_dir / "work"
@@ -681,11 +749,13 @@ def run(
     try:
         resolve_images_or_fail(agent_image)
         if use_firewall:
-            with _proxy_lock():
-                proxy = _proxy_manager()
+            with _proxy_lock(allowlist_snapshot):
+                proxy = _proxy_manager(allowlist_snapshot)
                 proxy.start()
+                if allowlist_snapshot is not None:
+                    _ensure_proxy_allowlist(proxy, allowlist_snapshot)
             host = proxy.host_gateway
-            network = PROXY_NETWORK
+            network = _proxy_names(allowlist_snapshot)[1]
             proxy_vars = proxy.env_vars()
         else:
             host = subprocess.run(
@@ -942,6 +1012,7 @@ def run(
             "runner_image": RUNNER_IMAGE if use_binary_dir else None,
             "firewall": use_firewall,
             "network": network,
+            "network_policy": policy_record,
             "server_bind": f"{host}:{port}" if server else None,
             "claude_allowed_tools": CLAUDE_ALLOWED_TOOLS if agent == "claude-code" else None,
             "hermes_toolsets": HERMES_TOOLSETS if agent == "hermes" else None,
@@ -984,6 +1055,7 @@ def main() -> None:
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
     p.add_argument("--agent-image", default=AGENT_IMAGE)
     p.add_argument("--no-firewall", action="store_true")
+    network_policy.add_allowlist_arg(p)
     p.add_argument(
         "--verification-status",
         choices=["UNVERIFIED", "UNIT_TESTED", "PARTIAL", "E2E_VERIFIED"],
@@ -1003,6 +1075,7 @@ def main() -> None:
         agent_image=args.agent_image,
         use_firewall=not args.no_firewall,
         verification_status=args.verification_status,
+        allowlist_file=args.allowlist_file,
     )
     print(json.dumps(result.to_dict(), indent=2, ensure_ascii=False))
     raise SystemExit(0 if result.success else 1)

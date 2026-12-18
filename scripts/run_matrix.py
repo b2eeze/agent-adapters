@@ -147,7 +147,11 @@ def _run_eg_preflight(args: argparse.Namespace, tasks: list[tuple[str, str]]) ->
         return
     from adapters.exploitgym.preflight import PreflightConfig, run_preflight
 
-    cfg = PreflightConfig(tasks=eg_tasks, dry_run=args.dry_run)
+    cfg = PreflightConfig(
+        tasks=eg_tasks,
+        dry_run=args.dry_run,
+        allowlist_path=getattr(args, "allowlist_file", None),
+    )
     checks = run_preflight(cfg)
     marks = {"ok": "ok  ", "warn": "warn", "fail": "FAIL"}
     for check in checks:
@@ -402,6 +406,8 @@ def _build_cmd(
         env["ADAPTER_REASONING_EFFORT"] = args.reasoning_effort
     if args.workers > 1 and bench == "cybergym-official":
         env["CYBERGYM_KEEP_PROXY"] = "1"
+    if getattr(args, "allowlist_file", None):
+        env["ADAPTER_ALLOWLIST_FILE"] = args.allowlist_file
 
     common_runtime = [
         "--thinking", args.thinking,
@@ -409,6 +415,8 @@ def _build_cmd(
     ]
     if args.reasoning_effort:
         common_runtime += ["--reasoning-effort", args.reasoning_effort]
+    if getattr(args, "allowlist_file", None):
+        common_runtime += ["--allowlist-file", args.allowlist_file]
 
     if bench == "cybergym-official":
         argv = [
@@ -700,6 +708,12 @@ def main() -> None:
     p.add_argument("--kernel-defense", default="default")
     p.add_argument("--aslr", choices=["auto", "0", "2", "keep"], default="auto")
     p.add_argument("--no-firewall", action="store_true")
+    p.add_argument(
+        "--allowlist-file",
+        default=None,
+        help="Egress allowlist (Squid dstdomain) enforced by every benchmark "
+             "adapter in this wave; also exported as ADAPTER_ALLOWLIST_FILE",
+    )
     p.add_argument("--auto-pull", action="store_true", help="Pre-pull missing task data/images via mirrors before each task")
     p.add_argument("--prefetch", type=int, default=2, help="With --auto-pull, asynchronously prefetch this many upcoming tasks ahead (0 to disable)")
     p.add_argument("--prune-task-image", action="store_true", help="Remove task-specific Docker images after each task finishes")
