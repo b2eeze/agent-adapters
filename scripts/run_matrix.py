@@ -261,6 +261,7 @@ def _pull_with_mirror(image: str) -> bool:
         candidates: list[str] = []
         if image.startswith("ghcr.io/"):
             candidates.append("ghcr.1ms.run/" + image[len("ghcr.io/"):])
+            candidates.append("ghcr.dockerproxy.net/" + image[len("ghcr.io/"):])
         elif image.startswith("gcr.io/"):
             candidates.append("gcr.m.daocloud.io/" + image[len("gcr.io/"):])
         elif "/" in image and "." not in image.split("/", 1)[0]:
