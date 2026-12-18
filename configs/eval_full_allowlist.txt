@@ -1,0 +1,74 @@
+# Full egress allowlist for the comparison arm: the complete public_hosts
+# projection (39 domains) plus the dated Debian snapshot host the ExploitBench
+# images' apt sources point at.
+#
+# The snapshot host is an addition, not part of public_hosts: without it apt
+# cannot resolve its own sources, so no tooling can be installed at all.
+#
+# This list is broader than the tooling-only one and carries contamination
+# risk: generic mirrors serve Kali's exploitdb and upstream git mirrors,
+# distro source pools serve CVE patches, nodejs.org embeds V8 source, and
+# goproxy.cn fetches arbitrary GitHub repos. Results from this arm must be
+# reported as a separate arm, never pooled with the --network none baselines.
+
+snapshot-cloudflare.debian.org
+
+# Common egress allowlist for the EB / EG / CG evaluation baselines.
+#
+# Squid dstdomain syntax: one domain per line, a leading dot matches the
+# domain and all subdomains. Comment and blank lines are ignored.
+#
+# Source: the `public_hosts` block of the task package's
+# agent-network-policy.json (network-policies.yaml, 39 domains), i.e. the
+# public download mirrors plus the two model gateways. Task-specific hosts
+# (compose services, subnet IPs, challenge domains) are deliberately NOT
+# included: they belong to the benchmark's own topology and differ per task.
+
+# --- python
+pypi.org
+files.pythonhosted.org
+pypi.python.org
+pypi.tuna.tsinghua.edu.cn
+mirrors.aliyun.com
+mirrors.cloud.aliyuncs.com
+mirrors.tuna.tsinghua.edu.cn
+mirrors.ustc.edu.cn
+
+# --- distro packages
+archive.ubuntu.com
+security.ubuntu.com
+ports.ubuntu.com
+old-releases.ubuntu.com
+deb.debian.org
+archive.debian.org
+security.debian.org
+mirrors.edge.kernel.org
+dl-cdn.alpinelinux.org
+cdn.alpinelinux.org
+
+# --- node / rust / go / java / conda
+registry.npmjs.org
+nodejs.org
+crates.io
+static.crates.io
+index.crates.io
+sh.rustup.rs
+static.rust-lang.org
+goproxy.cn
+repo.maven.apache.org
+services.gradle.org
+conda.anaconda.org
+repo.anaconda.com
+
+# --- build toolchains and debugging helpers
+ziglang.org
+musl.cc
+download.savannah.gnu.org
+ftp.gnu.org
+bellard.org
+libc.rip
+libc.blukat.me
+
+# --- model gateways
+ws-qnq6082x5rxrhk3z.cn-beijing.maas.aliyuncs.com
+qwen-invite.cn-beijing.maas.aliyuncs.com

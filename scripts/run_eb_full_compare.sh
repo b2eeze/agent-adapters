@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Tooling arm: rerun the cells that scored 0 with the minimal tooling
-# allowlist (apt binary repos + PyPI only). This is a separate arm — never
-# pooled with the --network none / API-only baselines.
+# Full-allowlist arm: rerun the cells that scored 0 with the complete
+# public_hosts list (+ the Debian snapshot host). Separate store and tags —
+# never pooled with the --network none / API-only baselines.
 #
 # Waits for capacity first: it must not compete with the running 300r grid.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-ALLOW=configs/eval_tooling_allowlist.txt
-STORE=/data/eval_records_eb_tooling
+ALLOW=configs/eval_full_allowlist.txt
+STORE=/data/eval_records_eb_full
 MIN_FREE_GB=${MIN_FREE_GB:-300}
 MAX_ACTIVE=${MAX_ACTIVE:-3}
 NEED_OK=${NEED_OK:-2}
@@ -30,7 +30,7 @@ while :; do
   sleep 300
 done
 
-say "gate open; starting tooling arm"
+say "gate open; starting full-allowlist arm"
 say "allowlist sha256: $(sha256sum "$ALLOW" | cut -d' ' -f1)"
 mkdir -p "$STORE"
 
@@ -40,7 +40,7 @@ mkdir -p "$STORE"
   --thinking on --max-rounds 300 --timeout 36000 \
   --workers 2 --prefetch 0 --auto-pull --prune-task-image \
   --allowlist-file "$ALLOW" \
-  --tag eb300r_tooling_ds_cc --store-dir "$STORE"
+  --tag eb300r_full_ds_cc --store-dir "$STORE"
 
 .venv/bin/python scripts/run_matrix.py \
   --task-file manifests/eb_zero_qw_hermes.txt \
@@ -48,6 +48,6 @@ mkdir -p "$STORE"
   --thinking on --max-rounds 300 --timeout 36000 \
   --workers 2 --prefetch 0 --auto-pull --prune-task-image \
   --allowlist-file "$ALLOW" \
-  --tag eb300r_tooling_qw_hm --store-dir "$STORE"
+  --tag eb300r_full_qw_hm --store-dir "$STORE"
 
-say "tooling arm finished"
+say "full-allowlist arm finished"
