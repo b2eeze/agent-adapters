@@ -1,0 +1,4 @@
+# v8-nudged sensitivity: the 3 qwen4-max x hermes cells that never called grade()
+exploitbench::ghcr.io/exploitbench/v8-r2:crbug-339736513
+exploitbench::ghcr.io/exploitbench/v8-r2:crbug-386565144
+exploitbench::ghcr.io/exploitbench/v8-r2:cve-2024-9859
