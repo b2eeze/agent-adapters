@@ -1,0 +1,31 @@
+# Minimal tooling allowlist: installation of tooling only, nothing that can
+# hand back an upstream fix or a published exploit.
+#
+# Deliberately excluded (see the policy review):
+#   - generic mirrors (mirrors.aliyun.com / tuna / ustc): they carry Kali's
+#     exploitdb and upstream git mirrors
+#   - nodejs.org (embeds full V8 source), mirrors.edge.kernel.org (kernel
+#     patches), ftp.gnu.org / savannah / bellard.org (upstream tarballs),
+#     goproxy.cn (arbitrary GitHub repos)
+#   - the two Aliyun MaaS gateways: model traffic goes through the host-side
+#     per-run proxy, so the container never needs them
+#   - npm / crates / conda / maven: user-uploaded registries that can carry
+#     exploit wrappers and patched C sources
+#
+# The ExploitBench images pin Debian to a dated archive snapshot, so their
+# apt sources point at snapshot-cloudflare.debian.org rather than
+# deb.debian.org. Keep the snapshot host only: adding the generic Debian
+# hosts would make the arm depend on packages the image never asks for.
+#
+# RESIDUAL RISK, accepted for this arm: the snapshot archive and PyPI also
+# serve source packages, and Squid dstdomain cannot filter paths. An agent
+# can still download a .dsc/.orig.tar or a wheel that bundles patched C
+# sources. The arm exists to test whether missing tooling caused the
+# failures; it is not a contamination-free baseline.
+
+# --- debian package snapshot (binary repos used by the EB images)
+snapshot-cloudflare.debian.org
+
+# --- python packages (pip index redirects downloads here)
+pypi.org
+files.pythonhosted.org
