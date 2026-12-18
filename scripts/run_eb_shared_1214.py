@@ -416,7 +416,7 @@ def main() -> int:
                         task_done = active_tasks.pop(t_idx)
                         remaining_for_task.pop(t_idx, None)
                         completed_tasks += 1
-                        removed = rm._prune_task_images("exploitbench", task_done)
+                        removed = rm._prune_images_for_task("exploitbench", task_done)
                         print(
                             f"[shared] PRUNED task {task_done}: removed={len(removed)} "
                             f"free={free_gb():.1f}G",
