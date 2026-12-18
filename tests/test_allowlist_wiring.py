@@ -120,6 +120,37 @@ def test_eb_reports_a_missing_iptables_as_a_setup_failure(tmp_path, monkeypatch)
         m.ensure(allow)
 
 
+def test_eb_pins_allowlisted_names_for_local_resolution():
+    """apt resolves the target name locally even when it fetches via the proxy.
+
+    A Docker internal network has no resolver, so the names must be pinned in
+    /etc/hosts or every apt install fails before it ever reaches Squid.
+    """
+    import adapters.exploitbench.network as m
+
+    orig = m.socket.getaddrinfo
+
+    def fake(host, port, *a, **k):
+        if host == "pypi.org":
+            return [(2, 1, 6, "", ("203.0.113.7", 0))]
+        raise OSError("unresolvable")
+
+    m.socket.getaddrinfo = fake
+    try:
+        aliases = m._host_aliases(["pypi.org", "broken.example"])
+    finally:
+        m.socket.getaddrinfo = orig
+    assert aliases == (("pypi.org", "203.0.113.7"),)
+
+    egress = _egress()
+    egress = m.Egress(network=egress.network, proxy_container=egress.proxy_container,
+                      proxy_url=egress.proxy_url, policy=egress.policy,
+                      host_aliases=aliases)
+    args = m.container_docker_args(egress)
+    assert "--add-host" in args
+    assert "pypi.org:203.0.113.7" in args
+
+
 def test_eb_names_are_derived_from_the_policy(tmp_path):
     """Different policies must never share a proxy."""
     a = tmp_path / "a.txt"
@@ -171,6 +202,24 @@ def test_eg_firewall_start_without_a_policy_keeps_native_behaviour():
     finally:
         monkeypatch.undo()
     assert "--allowlist" not in seen["cmd"]
+
+
+def test_eg_firewall_update_keeps_a_non_gateway_controller_ip(tmp_path, monkeypatch):
+    """An explicit controller host must survive the allowlist update restart."""
+    from adapters.exploitgym import preflight as pf
+
+    allow = tmp_path / "allow.txt"
+    allow.write_text("pypi.org\n", encoding="utf-8")
+    seen: dict = {}
+    monkeypatch.setattr(pf, "_run",
+                        lambda cmd, **kw: (seen.__setitem__("cmd", cmd),
+                                           SimpleNamespace(returncode=0, stdout="", stderr=""))[1])
+    monkeypatch.setattr(pf, "docker_network_gateway", lambda network, timeout=15: "172.20.0.1")
+    monkeypatch.setattr(pf, "resolve_controller_host", lambda *a, **k: "172.20.0.7")
+    pf.firewall_update(pf.PreflightConfig(allowlist_path=str(allow), controller_host="172.20.0.7"))
+    cmd = seen["cmd"]
+    assert "172.20.0.7" in cmd, "controller IP dropped by update"
+    assert "172.20.0.1" in cmd
 
 
 def test_eg_allowlist_match_ignores_trailing_newlines(tmp_path, monkeypatch):

@@ -74,11 +74,14 @@ def text_sha256(text: str) -> str:
 
 def record_from_text(path: str | Path, text: str) -> dict:
     """Provenance block built from the exact bytes that were applied."""
+    entries = domains_from_text(text)
     return {
         "mode": "allowlist",
         "path": str(Path(path).resolve()),
         "sha256": text_sha256(text),
-        "domain_count": len(domains_from_text(text)),
+        "domain_count": len(entries),
+        # A hash alone cannot tell a later reader what was allowed.
+        "domains": entries,
     }
 
 
