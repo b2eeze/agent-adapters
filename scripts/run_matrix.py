@@ -236,7 +236,7 @@ def _pull_lock():
 def _docker_pull(cand: str, timeout: float) -> bool:
     """Pull one candidate tag with a hard time bound."""
     try:
-        res = subprocess.run(["docker", "pull", cand], capture_output=True,
+        res = subprocess.run(["nice", "-n", "10", "ionice", "-c2", "-n7", "docker", "pull", cand], capture_output=True,
                              text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         print(f"[matrix] pull {cand}: timed out after {int(timeout)}s", flush=True)

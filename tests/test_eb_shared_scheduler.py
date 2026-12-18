@@ -66,3 +66,10 @@ def test_build_task_plan_prioritizes_local_and_skips_completed(monkeypatch, tmp_
     assert [g[0] for g in groups] == [t2, t1]  # local image t2 comes first
     assert len(groups[0][1]) == 5
     assert len(groups[1][1]) == 5  # t1 ds1214/hermes infra WAS kept for retry
+
+
+def test_select_combos_300r_excludes_100r():
+    c300 = sched.select_combos("300r")
+    assert len(c300) == 4
+    assert all(c["rounds"] == 300 for c in c300)
+    assert len(sched.select_combos("all")) == 6

@@ -169,13 +169,21 @@ def _make_run_args(combo: dict, *, timeout: int, zombie_timeout: int, max_resume
     )
 
 
-def build_task_plan(tasks: list[str], *, prioritize_local: bool = True) -> tuple[list[tuple[str, list[dict]]], int]:
+def select_combos(rounds_set: str = "300r") -> list[dict]:
+    if rounds_set == "300r":
+        return [c for c in COMBOS if c["rounds"] == 300]
+    if rounds_set == "all":
+        return list(COMBOS)
+    raise ValueError(f"Unsupported rounds_set: {rounds_set!r}")
+
+
+def build_task_plan(tasks: list[str], *, prioritize_local: bool = True, combos: list[dict] | None = None) -> tuple[list[tuple[str, list[dict]]], int]:
     """Return ([(task, pending_entries), ...], already_done_count)."""
     pending_groups: list[tuple[str, list[dict]]] = []
     done_count = 0
     for task in tasks:
         entries: list[dict] = []
-        for combo in COMBOS:
+        for combo in (combos if combos is not None else COMBOS):
             done, _src = _is_run_done(combo, task, retry_infra=True)
             if done:
                 done_count += 1
@@ -218,9 +226,10 @@ def _wait_for_disk(disk_floor_gb: float, *, stop_check=None) -> None:
 def main() -> int:
     p = argparse.ArgumentParser(description="Per-task shared-image ExploitBench orchestrator")
     p.add_argument("--task-file", default="manifests/eb_full_41.txt")
-    p.add_argument("--parallel", type=int, default=int(os.environ.get("MAX_PARALLEL", "4")))
-    p.add_argument("--task-window", type=int, default=int(os.environ.get("TASK_WINDOW", "2")))
-    p.add_argument("--disk-floor-gb", type=float, default=float(os.environ.get("DISK_FLOOR_GB", "300")))
+    p.add_argument("--rounds-set", choices=["300r", "all"], default=os.environ.get("ROUNDS_SET", "300r"))
+    p.add_argument("--parallel", type=int, default=int(os.environ.get("MAX_PARALLEL", "8")))
+    p.add_argument("--task-window", type=int, default=int(os.environ.get("TASK_WINDOW", "3")))
+    p.add_argument("--disk-floor-gb", type=float, default=float(os.environ.get("DISK_FLOOR_GB", "220")))
     p.add_argument("--timeout", type=int, default=36000)
     p.add_argument("--zombie-timeout", type=int, default=86400)
     p.add_argument("--max-resume-retries", type=int, default=3)
@@ -231,14 +240,15 @@ def main() -> int:
     STORE_300.mkdir(parents=True, exist_ok=True)
     STORE_100.mkdir(parents=True, exist_ok=True)
 
+    combos = select_combos(args.rounds_set)
     tasks = load_tasks(WORKSPACE / args.task_file)
-    total_grid = len(tasks) * len(COMBOS)
-    task_groups, already_done = build_task_plan(tasks, prioritize_local=True)
+    total_grid = len(tasks) * len(combos)
+    task_groups, already_done = build_task_plan(tasks, prioritize_local=True, combos=combos)
     pending_runs = sum(len(g) for _, g in task_groups)
 
     print(
         f"=== shared-image queue start {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} "
-        f"parallel={args.parallel} task_window={args.task_window} "
+        f"rounds_set={args.rounds_set} parallel={args.parallel} task_window={args.task_window} "
         f"disk_floor={args.disk_floor_gb:.0f}G free={free_gb():.1f}G ===",
         flush=True,
     )
