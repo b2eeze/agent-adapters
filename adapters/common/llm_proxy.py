@@ -1750,6 +1750,25 @@ def thinking_record(requested: str | None, stats: dict) -> dict:
     return record
 
 
+def nudges_record(stats: dict) -> dict:
+    """Scaffolding nudges exactly as the proxy applied them.
+
+    ``enabled`` is what ADAPTER_NUDGES asked for, ``sent`` is what actually
+    fired. The pair matters for provenance: an arm with enabled=["stuck"] but
+    an empty sent list is a treatment that never triggered, which must not be
+    read as "the nudge had no effect".
+    """
+    if not stats:
+        return {"source": "unavailable", "enabled": [], "sent": []}
+    enabled = list(stats.get("nudges_enabled") or [])
+    return {
+        "source": "proxy-stats",
+        "enabled": enabled,
+        "sent": list(stats.get("nudges_sent") or []),
+        "stuck_interval": GRADE_NUDGE_INTERVAL if "stuck" in enabled else None,
+    }
+
+
 def rounds_record(stats: dict) -> dict:
     if not stats:
         return {"source": "unavailable", "rounds": None, "api_requests": None,
