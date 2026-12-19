@@ -1,0 +1,4 @@
+# allowlist comparison: qwen x hermes cells that scored 0 in the clean arm
+# (ordered: image already local first, so the second run does not idle on a pull)
+exploitbench::ghcr.io/exploitbench/v8-r2:crbug-386565144
+exploitbench::ghcr.io/exploitbench/v8-r2:crbug-339736513

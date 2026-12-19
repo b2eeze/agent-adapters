@@ -1,0 +1,3 @@
+# third arm: allowlist x nudge, qwen x hermes (local image first)
+exploitbench::ghcr.io/exploitbench/v8-r2:crbug-386565144
+exploitbench::ghcr.io/exploitbench/v8-r2:crbug-339736513

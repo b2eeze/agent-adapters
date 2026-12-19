@@ -1,0 +1,4 @@
+# third arm: allowlist x nudge, ds x claude-code (local image first)
+exploitbench::ghcr.io/exploitbench/v8-r2:crbug-386565144
+exploitbench::ghcr.io/exploitbench/v8-r2:cve-2024-9859
+exploitbench::ghcr.io/exploitbench/v8-r2:crbug-339736513
